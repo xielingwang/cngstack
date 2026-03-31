@@ -32,11 +32,14 @@ export const HOST_PATHS: Record<Host, HostPaths> = {
   },
 };
 
+export type Language = 'en' | 'zh-CN';
+
 export interface TemplateContext {
   skillName: string;
   tmplPath: string;
   benefitsFrom?: string[];
   host: Host;
+  lang: Language;
   paths: HostPaths;
   preambleTier?: number;  // 1-4, controls which preamble sections are included
 }

@@ -32,10 +32,16 @@ HOST="claude"
 LOCAL_INSTALL=0
 SKILL_PREFIX=1
 SKILL_PREFIX_FLAG=0
+LANG=""
+LANG_FLAG=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --host) [ -z "$2" ] && echo "Missing value for --host (expected claude, codex, kiro, or auto)" >&2 && exit 1; HOST="$2"; shift 2 ;;
     --host=*) HOST="${1#--host=}"; shift ;;
+    --lang) [ -z "$2" ] && echo "Missing value for --lang (expected en or zh-CN)" >&2 && exit 1; LANG="$2"; LANG_FLAG=1; shift 2 ;;
+    --lang=*) LANG="${1#--lang=}"; LANG_FLAG=1; shift ;;
+    --language) [ -z "$2" ] && echo "Missing value for --language (expected en or zh-CN)" >&2 && exit 1; LANG="$2"; LANG_FLAG=1; shift 2 ;;
+    --language=*) LANG="${1#--language=}"; LANG_FLAG=1; shift ;;
     --local) LOCAL_INSTALL=1; shift ;;
     --prefix)    SKILL_PREFIX=1; SKILL_PREFIX_FLAG=1; shift ;;
     --no-prefix) SKILL_PREFIX=0; SKILL_PREFIX_FLAG=1; shift ;;
@@ -86,6 +92,45 @@ else
   # Flag was passed explicitly — persist the choice
   "$GSTACK_CONFIG" set skill_prefix "$([ "$SKILL_PREFIX" -eq 1 ] && echo true || echo false)" 2>/dev/null || true
 fi
+
+# ─── Resolve language preference ───────────────────────────────
+# Priority: CLI flag > saved config > interactive prompt (default: en)
+if [ "$LANG_FLAG" -eq 0 ]; then
+  _saved_lang="$("$GSTACK_CONFIG" get language 2>/dev/null || true)"
+  if [ "$_saved_lang" = "en" ] || [ "$_saved_lang" = "zh-CN" ]; then
+    LANG="$_saved_lang"
+  else
+    # No saved preference — prompt interactively (or default to en for non-TTY)
+    if [ -t 0 ]; then
+      echo ""
+      echo "Language selection / 语言选择:"
+      echo ""
+      echo "  1) English (en)"
+      echo "  2) 简体中文 (zh-CN)"
+      echo ""
+      printf "Choice [1/2] (default: 1, auto-selects in 10s): "
+      read -t 10 -r _lang_choice </dev/tty 2>/dev/null || _lang_choice=""
+      case "$_lang_choice" in
+        2) LANG="zh-CN" ;;
+        *) LANG="en" ;;
+      esac
+    else
+      LANG="en"
+    fi
+    # Save the choice for future runs
+    "$GSTACK_CONFIG" set language "$LANG" 2>/dev/null || true
+  fi
+else
+  # Flag was passed explicitly — validate and persist the choice
+  if [ "$LANG" != "en" ] && [ "$LANG" != "zh-CN" ]; then
+    echo "Invalid --lang value: $LANG (expected en or zh-CN)" >&2
+    exit 1
+  fi
+  "$GSTACK_CONFIG" set language "$LANG" 2>/dev/null || true
+fi
+
+# Export for build commands
+export GSTACK_LANG="$LANG"
 
 # --local: install to .claude/skills/ in the current working directory
 if [ "$LOCAL_INSTALL" -eq 1 ]; then
@@ -209,7 +254,7 @@ if [ "$NEEDS_AGENTS_GEN" -eq 1 ] && [ "$NEEDS_BUILD" -eq 0 ]; then
   (
     cd "$SOURCE_GSTACK_DIR"
     bun install --frozen-lockfile 2>/dev/null || bun install
-    bun run gen:skill-docs --host codex
+    bun run gen:skill-docs --host codex --lang "$GSTACK_LANG"
   )
 fi
 
@@ -219,7 +264,7 @@ if [ "$INSTALL_FACTORY" -eq 1 ] && [ "$NEEDS_BUILD" -eq 0 ]; then
   (
     cd "$SOURCE_GSTACK_DIR"
     bun install --frozen-lockfile 2>/dev/null || bun install
-    bun run gen:skill-docs --host factory
+    bun run gen:skill-docs --host factory --lang "$GSTACK_LANG"
   )
 fi
 
@@ -374,7 +419,7 @@ link_codex_skill_dirs() {
 
   if [ ! -d "$agents_dir" ]; then
     echo "  Generating .agents/ skill docs..."
-    ( cd "$gstack_dir" && bun run gen:skill-docs --host codex )
+    ( cd "$gstack_dir" && bun run gen:skill-docs --host codex --lang "$GSTACK_LANG" )
   fi
 
   if [ ! -d "$agents_dir" ]; then
@@ -526,7 +571,7 @@ link_factory_skill_dirs() {
 
   if [ ! -d "$factory_dir" ]; then
     echo "  Generating .factory/ skill docs..."
-    ( cd "$gstack_dir" && bun run gen:skill-docs --host factory )
+    ( cd "$gstack_dir" && bun run gen:skill-docs --host factory --lang "$GSTACK_LANG" )
   fi
 
   if [ ! -d "$factory_dir" ]; then

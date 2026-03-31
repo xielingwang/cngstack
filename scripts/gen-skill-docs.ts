@@ -7,11 +7,14 @@
  *
  * Supports --dry-run: generate to memory, exit 1 if different from committed file.
  * Used by skill:check and CI freshness checks.
+ *
+ * Supports --lang: select language for generated output (default: en)
+ * Example: --lang zh-CN
  */
 
 import { COMMAND_DESCRIPTIONS } from '../browse/src/commands';
 import { SNAPSHOT_FLAGS } from '../browse/src/snapshot';
-import { discoverTemplates } from './discover-skills';
+import { discoverTemplates, type Language } from './discover-skills';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { Host, TemplateContext } from './resolvers/types';
@@ -39,6 +42,25 @@ const HOST_ARG_VAL: HostArg = (() => {
 
 // For single-host mode, HOST is the host. For --host all, it's set per iteration below.
 let HOST: Host = HOST_ARG_VAL === 'all' ? 'claude' : HOST_ARG_VAL;
+
+// ─── Language Detection ──────────────────────────────────────
+
+const LANG_ARG = process.argv.find(a => a.startsWith('--lang') || a.startsWith('--language'));
+let LANG: Language = 'en';
+if (LANG_ARG) {
+  const val = LANG_ARG.includes('=') ? LANG_ARG.split('=')[1] : process.argv[process.argv.indexOf(LANG_ARG) + 1];
+  if (val === 'zh-CN' || val === 'en') {
+    LANG = val as Language;
+  } else {
+    throw new Error(`Unknown language: ${val}. Supported: en, zh-CN`);
+  }
+} else {
+  // Check environment variable
+  const envLang = process.env.GSTACK_LANG;
+  if (envLang === 'zh-CN' || envLang === 'en') {
+    LANG = envLang as Language;
+  }
+}
 
 // HostPaths, HOST_PATHS, and TemplateContext imported from ./resolvers/types (line 7-8)
 
@@ -321,10 +343,12 @@ function processExternalHost(
   return { content: result, outputPath, outputDir, symlinkLoop };
 }
 
-function processTemplate(tmplPath: string, host: Host = 'claude'): { outputPath: string; content: string; symlinkLoop?: boolean } {
+function processTemplate(tmplPath: string, host: Host = 'claude', outputPath?: string): { outputPath: string; content: string; symlinkLoop?: boolean } {
   const tmplContent = fs.readFileSync(tmplPath, 'utf-8');
   const relTmplPath = path.relative(ROOT, tmplPath);
-  let outputPath = tmplPath.replace(/\.tmpl$/, '');
+  // If outputPath is provided (from discoverTemplates with language handling), use it.
+  // Otherwise calculate it (legacy/discovery without lang).
+  let outputPathCalculated = outputPath || tmplPath.replace(/\.tmpl$/, '');
 
   // Determine skill directory relative to ROOT
   const skillDir = path.relative(ROOT, path.dirname(tmplPath));
@@ -346,7 +370,7 @@ function processTemplate(tmplPath: string, host: Host = 'claude'): { outputPath:
   const tierMatch = tmplContent.match(/^preamble-tier:\s*(\d+)$/m);
   const preambleTier = tierMatch ? parseInt(tierMatch[1], 10) : undefined;
 
-  const ctx: TemplateContext = { skillName, tmplPath, benefitsFrom, host, paths: HOST_PATHS[host], preambleTier };
+  const ctx: TemplateContext = { skillName, tmplPath, benefitsFrom, host, lang: LANG, paths: HOST_PATHS[host], preambleTier };
 
   // Replace placeholders (supports parameterized: {{NAME:arg1:arg2}})
   let content = tmplContent.replace(/\{\{(\w+(?::[^}]+)?)\}\}/g, (match, fullKey) => {
@@ -372,7 +396,7 @@ function processTemplate(tmplPath: string, host: Host = 'claude'): { outputPath:
   } else {
     const result = processExternalHost(content, tmplContent, host, skillDir, extractedDescription, ctx, extractedName || undefined);
     content = result.content;
-    outputPath = result.outputPath;
+    outputPathCalculated = result.outputPath;
     symlinkLoop = result.symlinkLoop;
   }
 
@@ -386,13 +410,16 @@ function processTemplate(tmplPath: string, host: Host = 'claude'): { outputPath:
     content = header + content;
   }
 
-  return { outputPath, content, symlinkLoop };
+  return { outputPath: outputPathCalculated, content, symlinkLoop };
 }
 
 // ─── Main ───────────────────────────────────────────────────
 
-function findTemplates(): string[] {
-  return discoverTemplates(ROOT).map(t => path.join(ROOT, t.tmpl));
+function findTemplates(): Array<{ tmplPath: string; outputPath: string }> {
+  return discoverTemplates(ROOT, LANG).map(t => ({
+    tmplPath: path.join(ROOT, t.tmpl),
+    outputPath: path.join(ROOT, t.output),
+  }));
 }
 
 const ALL_HOSTS: Host[] = ['claude', 'codex', 'factory'];
@@ -406,14 +433,16 @@ for (const currentHost of hostsToRun) {
     let hasChanges = false;
     const tokenBudget: Array<{ skill: string; lines: number; tokens: number }> = [];
 
-    for (const tmplPath of findTemplates()) {
+    for (const { tmplPath, outputPath: expectedOutputPath } of findTemplates()) {
       // Skip /codex skill for non-Claude hosts (it's a Claude wrapper around codex exec)
       if (currentHost !== 'claude') {
         const dir = path.basename(path.dirname(tmplPath));
         if (dir === 'codex') continue;
       }
 
-      const { outputPath, content, symlinkLoop } = processTemplate(tmplPath, currentHost);
+      const { outputPath: calculatedOutputPath, content, symlinkLoop } = processTemplate(tmplPath, currentHost, expectedOutputPath);
+      // processExternalHost can override outputPath for external hosts, use that
+      const outputPath = calculatedOutputPath;
       const relOutput = path.relative(ROOT, outputPath);
 
       if (symlinkLoop) {
