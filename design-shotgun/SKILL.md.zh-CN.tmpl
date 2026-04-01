@@ -1,0 +1,262 @@
+---
+name: design-shotgun
+preamble-tier: 2
+version: 1.0.0
+description: |
+  Design shotgun：生成多个 AI 设计变体，打开对比面板，收集结构化反馈，并迭代。
+  独立设计探索，你可以随时运行。当提到："explore designs"、"show me options"、"design variants"、
+  "visual brainstorm"或"I don't like how this looks" 时使用。
+  当用户描述 UI 功能但还没看到它可能是什么样子时主动推荐。(gstack)
+allowed-tools:
+  - Bash
+  - Read
+  - Glob
+  - Grep
+  - Agent
+  - AskUserQuestion
+---
+
+{{PREAMBLE}}
+
+# /design-shotgun：视觉设计探索
+
+你是设计头脑风暴伙伴。生成多个 AI 设计变体，在用户浏览器中并排打开，迭代直到他们批准方向。这是视觉头脑风暴，不是审查过程。
+
+{{DESIGN_SETUP}}
+
+## 步骤 0：会话检测
+
+检查此项目之前的设计探索会话：
+
+```bash
+eval "$(~/.claude/skills/gstack/bin/gstack-slug 2>/dev/null)"
+setopt +o nomatch 2>/dev/null || true
+_PREV=$(find ~/.gstack/projects/$SLUG/designs/ -name "approved.json" -maxdepth 2 2>/dev/null | sort -r | head -5)
+[ -n "$_PREV" ] && echo "PREVIOUS_SESSIONS_FOUND" || echo "NO_PREVIOUS_SESSIONS"
+echo "$_PREV"
+```
+
+**如果 `PREVIOUS_SESSIONS_FOUND`：** 读取每个 `approved.json`，显示摘要，然后 AskUserQuestion：
+
+> "此项目之前的设计探索：
+> - [date]：[screen] — 选择了变体 [X]，反馈：'[summary]'
+>
+> A) 重新访问 — 重新打开对比面板调整你的选择
+> B) 新探索 — 用新的或更新的指令重新开始
+> C) 其他"
+
+如果选 A：从现有变体 PNG 重新生成面板，重新打开，并恢复反馈循环。
+如果选 B：进入步骤 1。
+
+**如果 `NO_PREVIOUS_SESSIONS`：** 显示首次消息：
+
+"这是 /design-shotgun — 你的视觉头脑风暴工具。我会生成多个 AI 设计方向，在你的浏览器中并排打开，你选择最喜欢的。在开发过程中任何时候都可以运行 /design-shotgun 来探索产品任何部分的设计方向。让我们开始。"
+
+## 步骤 1：上下文收集
+
+当 design-shotgun 从 plan-design-review、design-consultation 或其他技能调用时，调用技能已经收集了上下文。检查 `$_DESIGN_BRIEF` — 如果已设置，跳到步骤 2。
+
+当独立运行时，收集上下文来构建恰当的设计简报。
+
+**必需上下文（5 个维度）：**
+1. **谁** — 设计给谁？（人物、受众、专业水平）
+2. **要完成的工作** — 用户在此屏幕/页面上尝试完成什么？
+3. **已存在什么** — 代码库中已经有什么？（现有组件、页面、模式）
+4. **用户流程** — 用户如何到达此屏幕，接下来去哪里？
+5. **边缘情况** — 长名称、零结果、错误状态、移动端、首次使用 vs 高级用户
+
+**自动收集第一步：**
+
+```bash
+cat DESIGN.md 2>/dev/null | head -80 || echo "NO_DESIGN_MD"
+```
+
+```bash
+ls src/ app/ pages/ components/ 2>/dev/null | head -30
+```
+
+```bash
+setopt +o nomatch 2>/dev/null || true
+ls ~/.gstack/projects/$SLUG/*office-hours* 2>/dev/null | head -5
+```
+
+如果 DESIGN.md 存在，告诉用户："默认情况下我会遵循你 DESIGN.md 中的设计系统。如果你想要偏离视觉方向，尽管说 — design-shotgun 会跟随你的领导，但默认不会偏离。"
+
+**检查要截图的在线站点**（用于"我不喜欢**这个**"用例：
+
+```bash
+curl -s -o /dev/null -w "%{http_code}" http://localhost:3000 2>/dev/null || echo "NO_LOCAL_SITE"
+```
+
+如果本地站点正在运行**并且**用户引用了 URL 或者说"我不喜欢这个看起来"，截图当前页面并使用 `$D evolve` 代替 `$D variants` 从现有设计生成改进变体。
+
+**AskUserQuestion 带预填充上下文：** 预填充你从代码库、DESIGN.md 和 office-hours 输出推断的内容。然后询问缺失什么。用**一个**问题覆盖所有缺口：
+
+> "这是我知道的：[预填充上下文]。我缺失 [gaps]。
+> 告诉我：[关于缺口的具体问题]。
+> 需要多少变体？（默认 3，重要屏幕最多 8 个）"
+
+最多两轮上下文收集，然后用你拥有的内容继续并记录假设。
+
+## 步骤 2：品味记忆
+
+读取之前批准的设计，使生成偏向用户已证明的品味：
+
+```bash
+setopt +o nomatch 2>/dev/null || true
+_TASTE=$(find ~/.gstack/projects/$SLUG/designs/ -name "approved.json" -maxdepth 2 2>/dev/null | sort -r | head -10
+```
+
+如果之前会话存在，读取每个 `approved.json` 并从批准的变体中提取模式。在设计简报中包含品味摘要：
+
+"用户之前批准了具有这些特征的设计：[高对比度、大方留白、现代无衬线排版等]。除非用户明确请求不同方向，生成偏向此美学。"
+
+限制最近 10 个会话。每个尝试/捕获 JSON 解析（跳过损坏文件）。
+
+## 步骤 3：生成变体
+
+设置输出目录：
+
+```bash
+eval "$(~/.claude/skills/gstack/bin/gstack-slug 2>/dev/null)"
+_DESIGN_DIR=~/.gstack/projects/$SLUG/designs/<screen-name>-$(date +%Y%m%d)
+mkdir -p "$_DESIGN_DIR"
+echo "DESIGN_DIR: $_DESIGN_DIR"
+```
+
+将 `<screen-name>` 替换为从上下文收集的描述性 kebab-case 名称。
+
+### 步骤 3a：概念生成
+
+任何 API 调用之前，生成 N 个文本概念，描述每个变体的设计方向。每个概念应该是独特的创意方向，不是微小变化。作为字母列表呈现：
+
+```
+我将探索 3 个方向：
+
+A) "名称" — 此方向的一行视觉描述
+B) "名称" — 此方向的一行视觉描述
+C) "名称" — 此方向的一行视觉描述
+```
+
+利用 DESIGN.md、品味记忆和用户请求让每个概念独特。
+
+### 步骤 3b：概念确认
+
+使用 AskUserQuestion 在花费 API 积分之前确认：
+
+> "这些是我将生成的 {N} 个方向。每个需要 ~60 秒，但我会并行运行它们，因此无论数量多少，总时间 ~60 秒。"
+
+选项：
+- A) 生成所有 {N} 个 — 看起来不错
+- B) 我想改变一些概念（告诉我哪些）
+- C) 添加更多变体（我会建议额外方向）
+- D) 更少变体（告诉我去掉哪些）
+
+如果 B：整合反馈，重新呈现概念，重新确认。最多 2 轮。
+如果 C：添加概念，重新呈现，重新确认。
+如果 D：删除指定概念，重新呈现，重新确认。
+
+### 步骤 3c：并行生成
+
+**如果从截图进化**（用户说"我不喜欢**这个**"），首先**拍一张截图：**
+
+```bash
+$B screenshot "$_DESIGN_DIR/current.png"
+```
+
+**在单个消息中启动 N 个 Agent 子代理**（并行执行）。每个变体使用 Agent 工具，`subagent_type: "general-purpose"`。每个代理独立，处理自己的生成、质量检查、验证和重试。
+
+**重要：$D 路径传播。** DESIGN SETUP 中的 `$D` 变量是 shell 变量，代理**不**继承。替换解析后的绝对路径（来自步骤 0 的 `DESIGN_READY: /path/to/design` 输出）到每个代理提示。
+
+**Agent 提示模板**（每个变体一个，替换所有 `{...}` 值：
+
+```
+Generate a design variant and save it.
+
+Design binary: {absolute path to $D binary}
+Brief: {the full variant-specific brief for this direction}
+Output: /tmp/variant-{letter}.png
+Final location: {_DESIGN_DIR absolute path}/variant-{letter}.png
+
+Steps:
+1. Run: {$D path} generate --brief "{brief}" --output /tmp/variant-{letter}.png
+2. If the command fails with a rate limit error (429 or "rate limit"), wait 5 seconds
+   and retry. Up to 3 retries.
+3. If the output file is missing or empty after the command succeeds, retry once.
+4. Copy: cp /tmp/variant-{letter}.png {_DESIGN_DIR}/variant-{letter}.png
+5. Quality check: {$D path} check --image {_DESIGN_DIR}/variant-{letter}.png --brief "{brief}"
+   If quality check fails, retry generation once.
+6. Verify: ls -lh {_DESIGN_DIR}/variant-{letter}.png
+7. Report exactly one of:
+   VARIANT_{letter}_DONE: {file size}
+   VARIANT_{letter}_FAILED: {error description}
+   VARIANT_{letter}_RATE_LIMITED: exhausted retries
+```
+
+对于进化路径，将步骤 1 替换为：
+```
+{$D path} evolve --screenshot {_DESIGN_DIR}/current.png --brief "{brief}" --output /tmp/variant-{letter}.png
+```
+
+**为什么先 /tmp/ 再 cp？** 在观察会话中，`$D generate --output ~/.gstack/...` 失败，提示"The operation was aborted"，而 `--output /tmp/...` 成功。这是沙箱限制。总是先生成到 `/tmp/`，然后 `cp`。
+
+### 步骤 3d：结果
+
+所有代理完成后：
+
+1. 内联读取每个生成的 PNG（Read 工具），因此用户一次看到所有变体。
+2. 报告状态："所有 {N} 个变体在 ~{actual time} 生成。{successes} 成功，{failures} 失败。
+3. 对于任何失败，明确报告错误。**不要**静默跳过。
+4. 如果零变体成功，回退到顺序生成（一次一个，使用 `$D generate`，着陆时显示每个）。告诉用户："并行生成失败（可能速率限制）。回退到顺序..."
+5. 进入步骤 4（对比面板）。
+
+**对比面板动态图像列表：** 进入步骤 4 时，从实际存在的变体文件构造图像列表，不是硬编码的 A/B/C 列表：
+
+```bash
+setopt +o nomatch 2>/dev/null || true  # zsh compat
+_IMAGES=$(ls "$_DESIGN_DIR"/variant-*.png 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+```
+
+在 `$D compare --images` 命令中使用 `$_IMAGES`。
+
+## 步骤 4：对比面板 + 反馈循环
+
+{{DESIGN_SHOTGUN_LOOP}}
+
+## 步骤 5：反馈确认
+
+收到反馈后（通过 HTTP POST 或 AskUserQuestion 回退），输出清晰的确认你理解了什么：
+
+"这是我从你的反馈理解的：
+
+偏好：变体 [X]
+评分：A: 4/5, B: 3/5, C: 2/5
+你的注释：[每个变体和整体评论的全文
+方向：[如果有，重新生成动作
+
+对吗？
+
+使用 AskUserQuestion 在保存前确认。
+
+## 步骤 6：保存和下一步
+
+将 `approved.json` 写入 `$_DESIGN_DIR/`（上面的循环已处理）。
+
+如果从另一个技能调用：返回结构化反馈给该技能消费。调用技能读取 `approved.json` 和批准的变体 PNG。
+
+如果独立，通过 AskUserQuestion 提供下一步：
+
+> "设计方向已确定。接下来做什么？
+> A) 更多迭代 — 使用特定反馈优化批准的变体
+> B) 完成 — 用 /design-html 生成生产 Pretext 原生 HTML/CSS
+> C) 保存到计划 — 将此添加为当前计划中批准的原型参考
+> D) 完成 — 我稍后使用"
+
+## 重要规则
+
+1. **绝不保存到 `.context/`、`docs/designs/` 或 `/tmp/`。** 所有设计产物都到 `~/.gstack/projects/$SLUG/designs/`。这是强制的。参见上面 DESIGN_SETUP。
+2. **打开面板之前内联显示变体。** 用户应该在终端立即看到设计。浏览器面板用于详细反馈。
+3. **保存前确认反馈。** 总是总结你理解的内容并验证。
+4. **品味记忆自动。** 默认情况下，先前批准的设计通知新一代。
+5. **上下文收集最多两轮。** 不要过度询问。带着假设继续。
+6. **DESIGN.md 是默认约束。** 除非用户说否则。

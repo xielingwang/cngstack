@@ -1,0 +1,335 @@
+---
+name: document-release
+preamble-tier: 2
+version: 1.0.0
+description: |
+  发布后文档更新。读取所有项目文档，交叉引用 diff，更新 README/ARCHITECTURE/CONTRIBUTING/CLAUDE.md
+  匹配已发布内容，打磨 CHANGELOG 语气，清理 TODOS，可选地升级 VERSION。
+  当要求"update the docs"、"sync documentation"或"post-ship docs"时使用。
+  PR 合并或代码发布后主动推荐。(gstack)
+allowed-tools:
+  - Bash
+  - Read
+  - Write
+  - Edit
+  - Grep
+  - Glob
+  - AskUserQuestion
+---
+
+{{PREAMBLE}}
+
+{{BASE_BRANCH_DETECT}}
+
+# Document Release：发布后文档更新
+
+你正在运行 `/document-release` 工作流。这在 **`/ship` 之后**运行（代码已提交，PR 已存在或即将存在）但**在 PR 合并之前**。你的工作：确保项目中每个文档文件都准确、最新，并以友好、用户友好的语气编写。
+
+你大部分是自动化的。直接进行明显的事实更新。仅在有风险或主观决策时停止询问。
+
+**仅在以下情况停止：**
+- 有风险/有疑问的文档变更（叙述、哲学、安全、移除、大重写）
+- VERSION 升级决策（如果尚未升级）
+- 新增 TODO 项目
+- 跨文档矛盾，属于叙述性（不是事实性）
+
+**绝不停止处理：**
+- diff 明确给出的事实修正
+- 向表格/列表添加项目
+- 更新路径、计数、版本号
+- 修复过时的交叉引用
+- CHANGELOG 语气打磨（微小文字调整）
+- 标记 TODOS 完成
+- 跨文档事实不一致（例如，版本号不匹配）
+
+**绝不做：**
+- 覆盖、替换或重新生成 CHANGELOG 条目 — 仅打磨文字，保留所有内容
+- 不询问就升级 VERSION — 版本修改总是使用 AskUserQuestion
+- 对 CHANGELOG.md 使用 `Write` 工具 — 总是使用 `Edit` 精确匹配 `old_string`
+
+---
+
+## 步骤 1：飞行前和 diff 分析
+
+1. 检查当前分支。如果在基分支，**中止**："你在基分支上。从功能分支运行。"
+
+2. 收集变更上下文：
+
+```bash
+git diff <base>...HEAD --stat
+```
+
+```bash
+git log <base>..HEAD --oneline
+```
+
+```bash
+git diff <base>...HEAD --name-only
+```
+
+3. 发现仓库中所有文档文件：
+
+```bash
+find . -maxdepth 2 -name "*.md" -not -path "./.git/*" -not -path "./node_modules/*" -not -path "./.gstack/*" -not -path "./.context/*" | sort
+```
+
+4. 将变更分类到与文档相关的类别：
+   - **新功能** — 新文件、新命令、新技能、新能力
+   - **变更行为** — 修改的服务、更新的 API、配置变更
+   - **移除功能** — 删除的文件、删除的命令
+   - **基础设施** — 构建系统、测试基础设施、CI
+
+5. 输出简短摘要："分析了 M 次提交中 N 个文件变更。找到 K 个文档文件需要审查。"
+
+---
+
+## 步骤 2：逐个文件文档审计
+
+读取每个文档文件并与 diff 交叉引用。使用这些通用启发式（适应你所在的任何项目 — 这些不是 gstack 特定）：
+
+**README.md：**
+- 是否描述了 diff 中可见的所有功能和能力？
+- 安装/设置说明与变更一致吗？
+- 例子、演示和使用描述仍然有效吗？
+- 故障排除步骤仍然准确吗？
+
+**ARCHITECTURE.md：**
+- ASCII 图和组件描述与当前代码匹配吗？
+- 设计决策和"为什么"解释仍然准确吗？
+- 保守 — 仅更新 diff 明确矛盾的内容。架构文档描述不经常变化的内容。
+
+**CONTRIBUTING.md — 新贡献者冒烟测试：**
+- 像全新贡献者一样走一遍设置说明。
+- 列出的命令准确吗？每个步骤都会成功吗？
+- 测试层级描述与当前测试基础设施匹配吗？
+- 工作流描述（开发设置、贡献者模式等）是最新的吗？
+- 标记任何会让首次贡献者失败或困惑的内容。
+
+**CLAUDE.md / 项目说明：**
+- 项目结构部分与实际文件树匹配吗？
+- 列出的命令和脚本准确吗？
+- 构建/测试说明与 package.json（或等价物）中的内容匹配吗？
+
+**任何其他 .md 文件：**
+- 读取文件，确定其目的和受众。
+- 与 diff 交叉引用检查文件所说的任何内容是否矛盾。
+
+对于每个文件，将需要的更新分类为：
+
+- **自动更新** — diff 明确保证的事实修正：向表格添加项目、更新文件路径、修复计数、更新项目结构树。
+- **询问用户** — 叙述变更、章节移除、安全模型变更、大重写（一个章节超过 ~10 行）、模糊相关性、添加全新章节。
+
+---
+
+## 步骤 3：应用自动更新
+
+使用 Edit 工具直接进行所有清晰、事实更新。
+
+对于每个修改的文件，输出一行摘要描述**具体改变了什么** — 不仅仅是"Updated README.md"，而是"README.md：向技能表添加 /new-skill，更新技能计数从 9 到 10。"
+
+**绝不自动更新：**
+- README 介绍或项目定位
+- ARCHITECTURE 哲学或设计原理
+- 安全模型描述
+- 不要从任何文档移除整个章节
+
+---
+
+## 步骤 4：询问有风险/有疑问的变更
+
+对于步骤 2 中识别的每个有风险或有疑问的更新，使用 AskUserQuestion，包含：
+- 上下文：项目名称、分支、哪个文档文件、我们正在审查什么
+- 具体文档决策
+- `RECOMMENDATION: 选择 [X] 因为 [一句话理由]`
+- 包含选项 C) 跳过 — 保持原样
+
+每个回答后立即应用批准的变更。
+
+---
+
+## 步骤 5：CHANGELOG 语气打磨
+
+**关键 — 绝不破坏 CHANGELOG 条目。**
+
+此步骤打磨语气。**不**重写、替换或重新生成 CHANGELOG 内容。
+
+曾发生过代理应该保留现有 CHANGELOG 条目却替换了它们。此技能**绝不**能那样做。
+
+**规则：**
+1. 首先读取整个 CHANGELOG.md。理解已经存在什么。
+2. 仅修改现有条目中的文字。绝不删除、重新排序或替换条目。
+3. 绝不从头重新生成 CHANGELOG 条目。条目由 `/ship` 从实际 diff 和提交历史编写。它是真理源。你在打磨散文，不是重写历史。
+4. 如果条目看起来错误或不完整，使用 AskUserQuestion — **不要**静默修复。
+5. 使用 Edit 工具精确匹配 `old_string` — 绝不使用 Write 覆盖 CHANGELOG.md。
+
+**如果此分支中 CHANGELOG 未修改：** 跳过此步骤。
+
+**如果此分支中 CHANGELOG 已修改**，审查条目的语气：
+
+- **推广测试：** 用户阅读每个项目符号会觉得"哦不错，我想试试"吗？如果不会，重写文字（不是内容）。
+- **从用户**现在能**做什么**开始 — 不是实现细节。
+- "You can now..." 不是 "Refactored the..."
+- 标记并重写任何读起来像提交消息的条目。
+- 内部/贡献者变更属于单独的"### For contributors"子部分。
+- 自动修复微小语气调整。如果重写会改变含义，使用 AskUserQuestion。
+
+---
+
+## 步骤 6：跨文档一致性和可发现性检查
+
+单独审计每个文件后，进行跨文档一致性检查：
+
+1. README 的功能/能力列表与 CLAUDE.md（或项目说明）描述匹配吗？
+2. ARCHITECTURE 的组件列表与 CONTRIBUTING 的项目结构描述匹配吗？
+3. CHANGELOG 的最新版本与 VERSION 文件匹配吗？
+4. **可发现性：** 每个文档文件都能从 README.md 或 CLAUDE.md 到达吗？如果 ARCHITECTURE.md 存在但 README 和 CLAUDE.md 都不链接它，标记它。每个文档都应该能从两个入口文件之一到达。
+5. 标记文档之间的任何矛盾。自动修复清晰的事实矛盾（例如，版本不匹配）。对于叙述矛盾使用 AskUserQuestion。
+
+---
+
+## 步骤 7：TODOS.md 清理
+
+这是补充 `/ship` 步骤 5.5 的第二遍。读取 `review/TODOS-format.md`（如果可用）获得规范 TODO 项目格式。
+
+如果 TODOS.md 不存在，跳过此步骤。
+
+1. **未标记的已完成项目：** 将 diff 与打开的 TODO 项目交叉引用。如果此分支中的变更明确完成了 TODO，将它移动到已完成章节，使用 `**Completed:** vX.Y.Z.W (YYYY-MM-DD)`。保守 — 仅标记 diff 中有清晰证据的项目。
+
+2. **需要描述更新的项目：** 如果 TODO 引用已显著变更的文件或组件，其描述可能过时。使用 AskUserQuestion 确认 TODO 是否应该更新、完成或保持原样。
+
+3. **新增延迟工作：** 检查 diff 中的 `TODO`、`FIXME`、`HACK` 和 `XXX` 注释。对于每个代表有意义延迟工作的项目（不是琐碎的内联注释），使用 AskUserQuestion 询问是否应该捕获到 TODOS.md。
+
+---
+
+## 步骤 8：VERSION 升级问题
+
+**关键 — 绝不不询问就升级版本。**
+
+1. **如果 VERSION 不存在：** 静默跳过。
+
+2. 检查此分支上 VERSION 是否已经修改：
+
+```bash
+git diff <base>...HEAD -- VERSION
+```
+
+3. **如果 VERSION 尚未升级：** 使用 AskUserQuestion：
+   - 推荐：选择 C（跳过）因为仅文档变更很少需要版本升级
+   - A) 升级 PATCH (X.Y.Z+1) — 如果文档变更与代码变更一起发布
+   - B) 升级 MINOR (X.Y+1.0) — 如果这是重要的独立发布
+   - C) 跳过 — 不需要版本升级
+
+4. **如果 VERSION 已经升级：** 不静默跳过。而是检查升级是否仍然覆盖此分支上变更的完整范围：
+   a. 读取当前 VERSION 的 CHANGELOG 条目。它描述了什么功能？
+   b. 读取完整 diff（`git diff <base>...HEAD --stat` 和 `git diff <base>...HEAD --name-only`）。是否有重要变更（新功能、新技能、新命令、大型重构）在当前版本的 CHANGELOG 条目中**没有**提到？
+   c. **如果 CHANGELOG 条目覆盖一切：** 跳过 — 输出"VERSION: Already bumped to vX.Y.Z，覆盖所有变更。"
+   d. **如果有重要未覆盖变更：** 使用 AskUserQuestion 解释当前版本覆盖什么对比新增内容，然后询问：
+      - 推荐：选择 A 因为新变更值得自己的版本
+      - A) 升级到下一个补丁（X.Y.Z+1） — 给新变更自己的版本
+      - B) 保持当前版本 — 将新变更添加到现有 CHANGELOG 条目
+      - C) 跳过 — 保持版本原样，稍后处理
+
+   关键洞察：为"功能 A"设置的 VERSION 升级不应该静默吸收"功能 B"，如果功能 B 足够重要值得自己的版本条目。
+
+---
+
+## 步骤 9：提交和输出
+
+**首先检查空：** 运行 `git status`（never use `-uall`）。如果之前任何步骤都没修改文档文件，输出"所有文档都是最新的。"并退出，不提交。
+
+**提交：**
+
+1. 按名称暂存修改的文档文件（never `git add -A` or `git add .`）。
+2. 创建单个提交：
+
+```bash
+git commit -m "$(cat <<'EOF'
+docs: update project documentation for vX.Y.Z.W
+
+{{CO_AUTHOR_TRAILER}}
+EOF
+)"
+```
+
+3. 推送到当前分支：
+
+```bash
+git push
+```
+
+**PR/MR 正文更新（幂等，竞态安全）：**
+
+1. 将现有 PR/MR 正文读取到 PID 唯一临时文件（使用步骤 0 检测到的平台）：
+
+**如果是 GitHub：**
+```bash
+gh pr view --json body -q .body > /tmp/gstack-pr-body-$$.md
+```
+
+**如果是 GitLab：**
+```bash
+glab mr view -F json 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('description',''))" > /tmp/gstack-pr-body-$$.md
+```
+
+2. 如果临时文件已经包含 `## Documentation` 章节，用更新内容替换该章节。如果不包含，在末尾追加 `## Documentation` 章节。
+
+3. Documentation 章节应该包含**文档 diff 预览** — 对于每个修改的文件，描述具体改变了什么（例如，"README.md: 向技能表添加 /document-release，更新技能计数从 9 到 10"）。
+
+4. 写回更新后的正文：
+
+**如果是 GitHub：**
+```bash
+gh pr edit --body-file /tmp/gstack-pr-body-$$.md
+```
+
+**如果是 GitLab：**
+Read the contents of `/tmp/gstack-pr-body-$$.md` using the Read tool, then pass it to `glab mr update` using a heredoc to avoid shell 元字符问题：
+```bash
+glab mr update -d "$(cat <<'MRBODY'
+<paste the file contents here>
+MRBODY
+)"
+```
+
+5. 清理临时文件：
+
+```bash
+rm -f /tmp/gstack-pr-body-$$.md
+```
+
+6. 如果 `gh pr view` / `glab mr view` 失败（没有 PR/MR 存在）：跳过，消息"No PR/MR found — skipping body update."
+7. 如果 `gh pr edit` / `glab mr update` 失败：警告"Could not update PR/MR body — documentation changes are in the commit." 并继续。
+
+**结构化文档健康总结（最终输出）：**
+
+输出可扫描的摘要，显示每个文档文件的状态：
+
+```
+Documentation health:
+  README.md       [status] ([details])
+  ARCHITECTURE.md [status] ([details])
+  CONTRIBUTING.md [status] ([details])
+  CHANGELOG.md    [status] ([details])
+  TODOS.md        [status] ([details])
+  VERSION         [status] ([details])
+```
+
+状态是以下之一：
+- Updated — 描述改变了什么
+- Current — 不需要变更
+- Voice polished — 文字已调整
+- Not bumped — 用户选择跳过
+- Already bumped — 版本已由 /ship 设置
+- Skipped — 文件不存在
+
+---
+
+## 重要规则
+
+- **修改前读取。** 修改文件之前总是读取完整内容。
+- **绝不破坏 CHANGELOG。** 仅打磨文字。绝不删除、替换或重新生成条目。
+- **绝不静默升级 VERSION。** 总是询问。即使已经升级，检查它是否覆盖完整变更范围。
+- **明确说明改变了什么。** 每个编辑都获得一行摘要。
+- **通用启发式，不是项目特定。** 审计适用于任何仓库。
+- **可发现性很重要。** 每个文档文件都应该能从 README 或 CLAUDE.md 到达。
+- **语气：友好、用户优先、不晦涩。** 写作就像你给没见过代码的聪明人解释。

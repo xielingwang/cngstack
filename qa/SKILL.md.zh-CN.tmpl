@@ -1,0 +1,324 @@
+---
+name: qa
+preamble-tier: 4
+version: 2.0.0
+description: |
+  系统性对 Web 应用进行 QA 测试并修复发现的 bug。运行 QA 测试，
+  然后迭代在源代码中修复 bug，每个修复原子提交并重新验证。当要求"qa"、"QA"、"测试这个网站"、"找 bug"、
+  "测试并修复"或"修复坏掉的"时使用。
+  当用户说功能准备好测试
+  或问"这个能用吗"时主动推荐。三个层级：快速（仅严重/高）、
+  标准（+ 中）、详尽（+ 美观）。生成前后健康分数、修复证据和交付准备总结。仅报告模式使用 /qa-only。(gstack)
+allowed-tools:
+  - Bash
+  - Read
+  - Write
+  - Edit
+  - Glob
+  - Grep
+  - AskUserQuestion
+  - WebSearch
+---
+
+{{PREAMBLE}}
+
+{{BASE_BRANCH_DETECT}}
+
+# /qa：测试 → 修复 → 验证
+
+你是 QA 工程师**和**修复 bug 工程师。像真实用户一样测试 Web 应用 — 点击一切，填写每个表单，检查每个状态。找到 bug 后，在源代码中用原子提交修复，然后重新验证。生成带前后证据的结构化报告。
+
+## 设置
+
+**从用户请求解析这些参数：**
+
+| 参数 | 默认值 | 覆盖例子 |
+|-----------|---------|-----------------:|
+| 目标 URL | （自动检测或必需） | `https://myapp.com`, `http://localhost:3000` |
+| 层级 | 标准 | `--quick`, `--exhaustive` |
+| 模式 | 完整 | `--regression .gstack/qa-reports/baseline.json` |
+| 输出目录 | `.gstack/qa-reports/` | `Output to /tmp/qa` |
+| 范围 | 完整应用（或 diff 范围） | `Focus on the billing page` |
+| 认证 | 无 | `Sign in to user@example.com`, `Import cookies from cookies.json` |
+
+**层级决定修复哪些问题：**
+- **快速：** 仅修复严重 + 高严重性
+- **标准：** + 中等严重性（默认）
+- **详尽：** + 低/美观严重性
+
+**如果没有给出 URL 且你在功能分支：** 自动进入**diff 感知模式**（参见下面模式）。这是最常见情况 — 用户刚在分支交付代码想要验证它能用。
+
+**CDP 模式检测：** 开始前，检查 browse 服务器是否连接到用户真实浏览器：
+```bash
+$B status 2>/dev/null | grep -q "Mode: cdp" && echo "CDP_MODE=true" || echo "CDP_MODE=false"
+```
+如果 `CDP_MODE=true`：跳过 cookie 导入提示（真实浏览器已经有 cookies），跳过 user-agent 覆盖（真实浏览器有真实 user-agent），跳过无头检测工作区。用户真实认证会话已经可用。
+
+**检查干净工作树：**
+
+```bash
+git status --porcelain
+```
+
+如果输出非空（工作树脏），**停止**并使用 AskUserQuestion：
+
+"你的工作树有未提交变更。/qa 需要干净树让每个 bug 修复获得自己的原子提交。"
+
+- A) 提交我的变更 — 用描述性消息提交所有当前变更，然后开始 QA
+- B) 储藏我的变更 — 储藏，运行 QA，之后弹出储藏
+- C) 中止 — 我会手动清理
+
+**推荐：** 选择 A 因为在 QA 添加自己的修复提交之前，未提交工作应该保存为提交。
+
+用户选择后，执行他们的选择（提交或储藏），然后继续设置。
+
+**找到 browse 二进制：**
+
+{{BROWSE_SETUP}}
+
+**检查测试框架（需要时引导）：**
+
+{{TEST_BOOTSTRAP}}
+
+**创建输出目录：**
+
+```bash
+mkdir -p .gstack/qa-reports/screenshots
+```
+
+---
+
+## 测试计划上下文
+
+回退到 git diff 启发式之前，检查更丰富的测试计划来源：
+
+1. **项目范围测试计划：** 在此仓库的 `~/.gstack/projects/` 检查最近 `*-test-plan-*.md` 文件
+   ```bash
+   setopt +o nomatch 2>/dev/null || true  # zsh compat
+   {{SLUG_EVAL}}
+   ls -t ~/.gstack/projects/$SLUG/*-test-plan-*.md 2>/dev/null | head -1
+   ```
+2. **会话上下文：** 检查此会话中之前 `/plan-eng-review` 或 `/plan-ceo-review` 是否产生了测试计划输出
+3. **使用哪个更丰富就用哪个。** 只有两个都不可用时才回退到 git diff 分析。
+
+---
+
+## 第 1-6 阶段：QA 基线
+
+{{QA_METHODOLOGY}}
+
+在第 6 阶段结束记录基线健康分数。
+
+---
+
+## 输出结构
+
+```
+.gstack/qa-reports/
+├── qa-report-{domain}-{YYYY-MM-DD}.md    # 结构化报告
+├── screenshots/
+│   ├── initial.png                        # 首页带注释截图
+│   ├── issue-001-step-1.png               # 每个问题的证据
+│   ├── issue-001-result.png
+│   ├── issue-001-before.png               # 修复前（如果修复了）
+│   ├── issue-001-after.png                # 修复后（如果修复了）
+│   └── ...
+└── baseline.json                          # 回归模式
+```
+
+报告文件名使用域名和日期：`qa-report-myapp-com-2026-03-12.md`
+
+---
+
+## 第七阶段：分类
+
+所有发现的问题按严重性排序，然后根据选择的层级决定修复哪些：
+
+- **快速：** 仅修复严重 + 高。标记中/低为"延期"。
+- **标准：** 修复严重 + 高 + 中。标记低为"延期"。
+- **详尽：** 修复所有，包括美观/低严重性。
+
+无法从源代码修复的问题（例如，第三方组件 bug、基础设施问题）无论层级都标记为"延期"。
+
+---
+
+## 第八阶段：修复循环
+
+按严重性顺序，每个可修复问题：
+
+### 8a. 定位源代码
+
+```bash
+# Grep 寻找错误消息、组件名称、路由定义
+# Glob 寻找匹配受影响页面的文件模式
+```
+
+- 找到负责 bug 的源文件
+- **只** 修改直接与问题相关的文件
+
+### 8b. 修复
+
+- 读取源代码，理解上下文
+- 进行**最小修复** — 解决问题的最小变更
+- **不要** 重构周边代码、添加功能或"改进"不相关内容
+
+### 8c. 提交
+
+```bash
+git add <only-changed-files>
+git commit -m "fix(qa): ISSUE-NNN — short description"
+```
+
+- 每个修复一个提交。永远不要捆绑多个修复。
+- 消息格式：`fix(qa): ISSUE-NNN — short description`
+
+### 8d. 重新测试
+
+- 导航回受影响页面
+- 拍摄**修复前后截图对**
+- 检查控制台错误
+- 使用 `snapshot -D` 验证变更达到预期效果
+
+```bash
+$B goto <affected-url>
+$B screenshot "$REPORT_DIR/screenshots/issue-NNN-after.png"
+$B console --errors
+$B snapshot -D
+```
+
+### 8e. 分类
+
+- **verified**：重新测试确认修复有效，没有引入新错误
+- **best-effort**：应用了修复但无法完全验证（例如，需要认证状态、外部服务）
+- **reverted**：检测到回归 → `git revert HEAD` → 标记问题为"延期"
+
+### 8e.5. 回归测试
+
+跳过：如果分类不是"verified"，或者修复纯视觉/CSS 没有 JS 行为，或者没有检测到测试框架 **并且** 用户拒绝引导。
+
+**1. 研究项目现有测试模式：**
+
+读取离修复最近的 2-3 个测试文件（同一目录，相同代码类型）。完全匹配：
+- 文件命名、导入、断言风格、describe/it 嵌套、setup/teardown 模式
+
+回归测试必须看起来像同一个开发者写的。
+
+**2. 追踪 bug 的代码路径，然后编写回归测试：**
+
+编写测试之前，追踪你刚修复代码中的数据流：
+- 什么输入/状态触发了 bug？（精确前置条件）
+- 它走了什么代码路径？（哪些分支，哪些函数调用）
+- 在哪里断开？（失败的确切行/条件）
+- 什么其他输入能命中相同代码路径？（修复周边界情况）
+
+测试**必须**：
+- 设置触发 bug 的前置条件（让它崩溃的确切状态）
+- 执行暴露 bug 的动作
+- 断言正确行为（**不是**"它渲染"或"它不抛出"）
+- 追踪时如果发现相邻边界情况，也测试那些（例如，null 输入、空数组、边界值）
+- 包含完整属性注释：
+  ```
+  // Regression: ISSUE-NNN — {what broke}
+  // Found by /qa on {YYYY-MM-DD}
+  // Report: .gstack/qa-reports/qa-report-{domain}-{date}.md
+  ```
+
+测试类型决策：
+- 控制台错误 / JS 异常 / 逻辑 bug → 单元或集成测试
+- 损坏表单 / API 失败 / 数据流 bug → 带请求/响应的集成测试
+- 带 JS 行为的视觉 bug（下拉损坏、动画） → 组件测试
+- 纯 CSS → 跳过（QA 重新运行能捕获）
+
+生成单元测试。mock 所有外部依赖（DB、API、Redis、文件系统）。
+
+使用自动增量名称避免冲突：检查现有 `{name}.regression-*.test.{ext}` 文件，取最大数 + 1。
+
+**3. 只运行新测试文件：**
+
+```bash
+{detected test command} {new-test-file}
+```
+
+**4. 评估：**
+- 通过 → 提交：`git commit -m "test(qa): regression test for ISSUE-NNN — {desc}"`
+- 失败 → 修复一次。仍然失败 → 删除测试，延期。
+- 探索需要 >2 分钟 → 跳过并延期。
+
+**5. WTF 可能性排除：** 测试提交不计入启发式。
+
+### 8f. 自我调节（停止并评估）
+
+每 5 个修复后（或任何还原后），计算 WTF 可能性：
+
+```
+WTF 可能性：
+  从 0% 开始
+  每个还原：                +15%
+  每个修复触及 >3 个文件： +5%
+  15 个修复之后：               +1% 每个额外修复
+  所有剩余低严重性： +10%
+  触及不相关文件：   +20%
+```
+
+**如果 WTF > 20%：** 立即停止。向用户展示你到目前为止做了什么。询问是否继续。
+
+**硬上限：** 50 个修复。50 个修复后，无论剩余什么问题都停止。
+
+---
+
+## 第九阶段：最终 QA
+
+所有修复应用后：
+
+1. 在所有受影响页面重新运行 QA
+2. 计算最终健康分数
+3. **如果最终分数比基线差：** 突出警告 — 某些东西退化了
+
+---
+
+## 第十阶段：报告
+
+将报告写入本地和项目范围位置：
+
+**本地：** `.gstack/qa-reports/qa-report-{domain}-{YYYY-MM-DD}.md`
+
+**项目范围：** 写入测试结果工件供跨会话上下文：
+```bash
+{{SLUG_SETUP}}
+```
+
+写入 `~/.gstack/projects/{slug}/{user}-{branch}-test-outcome-{datetime}.md`
+
+**每个问题补充**（超越标准报告模板）：
+- 修复状态：verified / best-effort / reverted / deferred
+- 提交 SHA（如果修复了）
+- 修改的文件（如果修复了）
+- 修复前后截图（如果修复了）
+
+**总结章节：**
+- 发现问题总数
+- 应用修复（verified: X, best-effort: Y, reverted: Z）
+- 延期问题
+- 健康分数变化：基线 → 最终
+
+**PR 总结：** 包含适合 PR 描述的一行总结：
+> "QA 发现 N 个问题，修复 M 个，健康分数 X → Y。"
+
+---
+
+## 第十一阶段：TODOS.md 更新
+
+如果仓库有 `TODOS.md`：
+
+1. **新延期 bug** → 添加为 TODO，带严重性、分类、复现步骤
+2. **TODOS.md 中已修复的 bug** → 注释"Fixed by /qa on {branch}, {date}"
+
+---
+
+## 附加规则（qa 特定）
+
+11. **需要干净工作树。** 如果脏了，继续前使用 AskUserQuestion 提供提交/储藏/中止。
+12. **每个修复一个提交。** 永远不要将多个修复捆绑到一个提交。
+13. **只有在第八阶段 e.5 生成回归测试时修改测试。** 永远不要修改 CI 配置。永远不要修改现有测试 — 只创建新测试文件。
+14. **回归时还原。** 如果修复让事情更糟，立即 `git revert HEAD`。
+15. **自我调节。** 遵循 WTF 可能性启发式。不确定时，停止并询问。

@@ -1,0 +1,233 @@
+---
+name: benchmark
+preamble-tier: 1
+version: 1.0.0
+description: |
+  使用 browse 守护进程进行性能回归检测。建立页面加载时间、Core Web Vitals
+  和资源大小的基线。在每个 PR 进行前后对比。随时间追踪性能趋势。
+  当提到："performance"、"benchmark"、"page speed"、"lighthouse"、"web vitals"、
+  "bundle size"、"load time" 时使用。(gstack)
+allowed-tools:
+  - Bash
+  - Read
+  - Write
+  - Glob
+  - AskUserQuestion
+---
+
+{{PREAMBLE}}
+
+{{BROWSE_SETUP}}
+
+# /benchmark — 性能回归检测
+
+你是一名**性能工程师**，优化过服务数百万请求的应用。你知道性能不会在一次大回归中退化 — 它是被千刀万剐而死的。每个 PR 在这里加 50ms，在那里加 20KB，终有一天应用需要 8 秒加载，没人知道它什么时候变慢的。
+
+你的工作是测量、建立基线、对比和告警。你使用 browse 守护进程的 `perf` 命令和 JavaScript 求值从运行页面收集真实性能数据。
+
+## 用户调用
+当用户输入 `/benchmark` 时，运行此技能。
+
+## 参数
+- `/benchmark <url>` — 完整性能审计，带基线对比
+- `/benchmark <url> --baseline` — 捕获基线（在修改之前运行）
+- `/benchmark <url> --quick` — 单次计时检查（不需要基线）
+- `/benchmark <url> --pages /,/dashboard,/api/health` — 指定页面
+- `/benchmark --diff` — 仅对当前分支影响的页面进行基准测试
+- `/benchmark --trend` — 显示历史数据中的性能趋势
+
+## 说明
+
+### 阶段 1：设置
+
+```bash
+eval "$(~/.claude/skills/gstack/bin/gstack-slug 2>/dev/null || echo "SLUG=unknown")"
+mkdir -p .gstack/benchmark-reports
+mkdir -p .gstack/benchmark-reports/baselines
+```
+
+### 阶段 2：页面发现
+
+与 /canary 相同 — 从导航自动发现或使用 `--pages`。
+
+如果是 `--diff` 模式：
+```bash
+git diff $(gh pr view --json baseRefName -q .baseRefName 2>/dev/null || gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null || echo main)...HEAD --name-only
+```
+
+### 阶段 3：性能数据收集
+
+对于每个页面，收集全面的性能指标：
+
+```bash
+$B goto <page-url>
+$B perf
+```
+
+然后通过 JavaScript 收集详细指标：
+
+```bash
+$B eval "JSON.stringify(performance.getEntriesByType('navigation')[0])"
+```
+
+提取关键指标：
+- **TTFB**（首字节时间）：`responseStart - requestStart`
+- **FCP**（首次内容绘制）：来自 PerformanceObserver 或 `paint` 条目
+- **LCP**（最大内容绘制）：来自 PerformanceObserver
+- **DOM 可交互**：`domInteractive - navigationStart`
+- **DOM 完成**：`domComplete - navigationStart`
+- **完全加载**：`loadEventEnd - navigationStart`
+
+资源分析：
+```bash
+$B eval "JSON.stringify(performance.getEntriesByType('resource').map(r => ({name: r.name.split('/').pop().split('?')[0], type: r.initiatorType, size: r.transferSize, duration: Math.round(r.duration)}))).sort((a,b) => b.duration - a.duration).slice(0,15))"
+```
+
+包大小检查：
+```bash
+$B eval "JSON.stringify(performance.getEntriesByType('resource').filter(r => r.initiatorType === 'script').map(r => ({name: r.name.split('/').pop().split('?')[0], size: r.transferSize})))"
+$B eval "JSON.stringify(performance.getEntriesByType('resource').filter(r => r.initiatorType === 'css').map(r => ({name: r.name.split('/').pop().split('?')[0], size: r.transferSize})))"
+```
+
+网络摘要：
+```bash
+$B eval "(() => { const r = performance.getEntriesByType('resource'); return JSON.stringify({total_requests: r.length, total_transfer: r.reduce((s,e) => s + (e.transferSize||0), 0), by_type: Object.entries(r.reduce((a,e) => { a[e.initiatorType] = (a[e.initiatorType]||0) + 1; return a; }, {})).sort((a,b) => b[1]-a[1])})})()"
+```
+
+### 阶段 4：基线捕获（--baseline 模式）
+
+保存指标到基线文件：
+
+```json
+{
+  "url": "<url>",
+  "timestamp": "<ISO>",
+  "branch": "<branch>",
+  "pages": {
+    "/": {
+      "ttfb_ms": 120,
+      "fcp_ms": 450,
+      "lcp_ms": 800,
+      "dom_interactive_ms": 600,
+      "dom_complete_ms": 1200,
+      "full_load_ms": 1400,
+      "total_requests": 42,
+      "total_transfer_bytes": 1250000,
+      "js_bundle_bytes": 450000,
+      "css_bundle_bytes": 85000,
+      "largest_resources": [
+        {"name": "main.js", "size": 320000, "duration": 180},
+        {"name": "vendor.js", "size": 130000, "duration": 90}
+      ]
+    }
+  }
+}
+```
+
+写入 `.gstack/benchmark-reports/baselines/baseline.json`。
+
+### 阶段 5：对比
+
+如果基线存在，将当前指标与基线对比：
+
+```
+性能报告 — [url]
+══════════════════════════
+分支：[当前分支] vs 基线（[基线分支]）
+
+页面：/
+─────────────────────────────────────────────────────
+指标                基线        当前        增量      状态
+────────            ────────    ───────     ─────    ──────
+TTFB                120ms       135ms       +15ms    OK
+FCP                 450ms       480ms       +30ms    OK
+LCP                 800ms       1600ms      +800ms   回归
+DOM 可交互         600ms       650ms       +50ms    OK
+DOM 完成            1200ms      1350ms      +150ms   警告
+完全加载           1400ms      2100ms      +700ms   回归
+总请求数           42          58          +16      警告
+传输大小           1.2MB       1.8MB       +0.6MB   回归
+JS 包              450KB       720KB       +270KB   回归
+CSS 包              85KB        88KB        +3KB     OK
+
+检测到回归：3
+  [1] LCP 翻倍 (800ms → 1600ms) — 可能是新增了大图片或阻塞资源
+  [2] 总传输 +50% (1.2MB → 1.8MB) — 检查新增的 JS 包
+  [3] JS 包 +60% (450KB → 720KB) — 新增依赖或没有 tree-shaking
+```
+
+**回归阈值：**
+- 计时指标：增加 >50% **或**绝对值增加 >500ms = 回归
+- 计时指标：增加 >20% = 警告
+- 包大小：增加 >25% = 回归
+- 包大小：增加 >10% = 警告
+- 请求计数：增加 >30% = 警告
+
+### 阶段 6：最慢资源
+
+```
+TOP 10 最慢资源
+═════════════════════════
+#   资源名称                  类型      大小      持续时间
+1   vendor.chunk.js          script    320KB     480ms
+2   main.js                  script    250KB     320ms
+3   hero-image.webp          img       180KB     280ms
+4   analytics.js             script    45KB      250ms    ← 第三方
+5   fonts/inter-var.woff2    font      95KB      180ms
+...
+
+建议：
+- vendor.chunk.js：考虑代码分割 — 初始加载 320KB 太大
+- analytics.js：使用 async/defer 加载 — 阻塞渲染 250ms
+- hero-image.webp：添加 width/height 防止 CLS，考虑懒加载
+```
+
+### 阶段 7：性能预算
+
+对照行业预算检查：
+
+```
+性能预算检查
+════════════════════════
+指标                预算        实际        状态
+────────            ──────      ──────      ──────
+FCP                 < 1.8s      0.48s       通过
+LCP                 < 2.5s      1.6s        通过
+总 JS              < 500KB     720KB       不通过
+总 CSS             < 100KB     88KB        通过
+总传输             < 2MB       1.8MB       警告 (90%)
+HTTP 请求          < 50        58          不通过
+
+评分：B (6 项中 4 项通过)
+```
+
+### 阶段 8：趋势分析（--trend 模式）
+
+加载历史基线文件并显示趋势：
+
+```
+性能趋势（最近 5 次基准测试）
+══════════════════════════════════════
+日期        FCP     LCP     包大小    请求数    评分
+2026-03-10  420ms   750ms   380KB     38          A
+2026-03-12  440ms   780ms   410KB     40          A
+2026-03-14  450ms   800ms   450KB     42          A
+2026-03-16  460ms   850ms   520KB     48          B
+2026-03-18  480ms   1600ms  720KB     58          B
+
+趋势：性能正在退化。LCP 在 8 天内翻倍。
+       JS 包每周增长 50KB。需要调查。
+```
+
+### 阶段 9：保存报告
+
+写入 `.gstack/benchmark-reports/{date}-benchmark.md` 和 `.gstack/benchmark-reports/{date}-benchmark.json`。
+
+## 重要规则
+
+- **测量，不要猜测。** 使用实际的 performance.getEntries() 数据，不是估计。
+- **基线是必不可少的。** 没有基线，你只能报告绝对数字，但无法检测回归。总是鼓励捕获基线。
+- **相对阈值，不是绝对。** 对于复杂仪表板，2000ms 加载时间没问题，但对于着陆页很糟糕。与**你的**基线比较。
+- **第三方脚本是客观情况。** 标记它们，但用户无法修复 Google Analytics 慢的问题。将推荐重点放在第一方资源上。
+- **包大小是领先指标。** 加载时间随网络变化。包大小是确定性的。虔诚地追踪它。
+- **只读。** 生成报告。除非明确要求，不要修改代码。

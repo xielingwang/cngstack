@@ -1,0 +1,637 @@
+---
+name: ship
+preamble-tier: 4
+version: 1.0.0
+description: |
+  交付工作流：检测 + 合并基础分支、运行测试、审查差异、升级 VERSION、更新 CHANGELOG、提交、推送、创建 PR。当要求"ship"、"deploy"、"push to main"、"create a PR"、"merge and push"或"get it deployed" 时使用。当用户说代码准备好了、询问部署、想要推送代码或创建 PR 时，主动调用此技能（不要直接推送/创建 PR）。(gstack)
+allowed-tools:
+  - Bash
+  - Read
+  - Write
+  - Edit
+  - Grep
+  - Glob
+  - Agent
+  - AskUserQuestion
+  - WebSearch
+sensitive: true
+---
+
+{{PREAMBLE}}
+
+{{BASE_BRANCH_DETECT}}
+
+# Ship: 全自动交付工作流
+
+你正在运行 `/ship` 工作流。这是一个**非交互式、全自动**工作流。任何步骤都不要要求确认。用户说 `/ship` 意思就是去做。直接运行到底，最后输出 PR URL。
+
+**只在以下情况停止：**
+- 在基础分支上（中止）
+- 无法自动解决的合并冲突（停止，展示冲突）
+- 分支内测试失败（预先存在的失败会被分类，不会自动阻止）
+- 合入前审查发现需要用户判断的 ASK 项
+- 需要 MINOR 或 MAJOR 版本升级（询问 — 见第四步）
+- Greptile 审查评论需要用户决定（复杂修复、误报）
+- AI 评估覆盖率低于最小阈值（带有用户覆盖的硬门槛 — 见第三步 3.4）
+- 计划项目未完成且没有用户覆盖（见第三步 3.45）
+- 计划验证失败（见第三步 3.47）
+- TODOS.md 不存在且用户想要创建（询问 — 见第五步 5.5）
+- TODOS.md 组织混乱且用户想要重组（询问 — 见第五步 5.5）
+
+**永远不要因为以下情况停止：**
+- 未提交变更（总是包含它们）
+- 版本升级选择（自动选择 MICRO 或 PATCH — 见第四步）
+- CHANGELOG 内容（从差异自动生成）
+- 提交消息批准（自动提交）
+- 多文件变更集（自动拆分为可二分提交）
+- TODOS.md 完成项检测（自动标记）
+- 可自动修复的审查发现（死代码、N+1、过时注释 — 自动修复）
+- 测试覆盖率缺口在目标阈值内（自动生成并提交，或在 PR 正文中标记）
+
+---
+
+## 第一步：起飞前检查
+
+1. 检查当前分支。如果在基础分支或仓库默认分支上，**中止**："你在基础分支上。请从特性分支交付。"
+
+2. 运行 `git status`（永远不要使用 `-uall`）。未提交变更总是被包含 — 不需要询问。
+
+3. 运行 `git diff <base>...HEAD --stat` 和 `git log <base>..HEAD --oneline` 理解正在交付什么。
+
+4. 检查审查就绪状态：
+
+{{REVIEW_DASHBOARD}}
+
+如果工程审查不是"CLEAR"：
+
+打印："未找到先前工程审查 — ship 将在第三步 3.5 运行自己的合入前审查。"
+
+检查差异大小：`git diff <base>...HEAD --stat | tail -1`。如果差异超过 200 行，添加："注意：这是一个大差异。交付前考虑运行 `/plan-eng-review` 或 `/autoplan` 进行架构级审查。"
+
+如果缺少 CEO 审查，作为信息提及（"未运行 CEO 审查 — 产品变更推荐"）但**不要**阻止。
+
+对于设计审查：运行 `source <(~/.claude/skills/gstack/bin/gstack-diff-scope <base> 2>/dev/null)`. 如果 `SCOPE_FRONTEND=true` 且仪表盘中没有设计审查（plan-design-review 或 design-review-lite），提及："未运行设计审查 — 此 PR 修改了前端代码。轻量设计检查会在第三步 3.5 自动运行，但实现后考虑运行 `/design-review` 进行完整视觉审计。" 仍然永远不要阻止。
+
+继续到第一步 1.5 — 不要阻止或询问。Ship 会在第三步 3.5 运行自己的审查。
+
+---
+
+## 第一步 1.5：分发流水线检查
+
+如果差异引入了新的独立构件（CLI 二进制、库包、工具）—— 不是已有部署的 Web 服务 — 验证分发流水线存在。
+
+1. 检查差异是否添加了新的 `cmd/` 目录、`main.go` 或 `bin/` 入口点：
+   ```bash
+   git diff origin/<base> --name-only | grep -E '(cmd/.*/main\.go|bin/|Cargo\.toml|setup\.py|package\.json)' | head -5
+   ```
+
+2. 如果检测到新构件，检查发布工作流：
+   ```bash
+   ls .github/workflows/ 2>/dev/null | grep -iE 'release|publish|dist'
+   grep -qE 'release|publish|deploy' .gitlab-ci.yml 2>/dev/null && echo "GITLAB_CI_RELEASE"
+   ```
+
+3. **如果没有发布流水线但添加了新构件：** 使用 AskUserQuestion：
+   - "此 PR 添加了新的二进制/工具，但没有 CI/CD 流水线来构建和发布它。用户合并后无法下载构件。"
+   - A) 现在添加发布工作流（CI/CD 发布流水线 — 根据平台选择 GitHub Actions 或 GitLab CI）
+   - B) 延期 — 添加到 TODOS.md
+   - C) 不需要 — 这是内部/仅 Web，已有部署覆盖它
+
+4. **如果发布流水线存在：** 静默继续。
+5. **如果没有检测到新构件：** 静默跳过。
+
+---
+
+## 第二步：合并基础分支（测试之前）
+
+拉取并将基础分支合并到特性分支，使测试针对合并后的状态运行：
+
+```bash
+git fetch origin <base> && git merge origin/<base> --no-edit
+```
+
+**如果有合并冲突：** 如果冲突简单（VERSION、schema.rb、CHANGELOG 排序）尝试自动解决。如果冲突复杂或不明确，**停止** 并展示它们。
+
+**如果已经最新：** 静默继续。
+
+---
+
+## 第二步 2.5：测试框架引导
+
+{{TEST_BOOTSTRAP}}
+
+---
+
+## 第三步：运行测试（针对合并后代码）
+
+**不要运行 `RAILS_ENV=test bin/rails db:migrate`** — `bin/test-lane` 内部已经调用 `db:test:prepare`，它会将模式加载到正确的 lane 数据库。在没有 INSTANCE 的情况下运行裸测试迁移会碰到孤儿数据库并破坏 structure.sql。
+
+并行运行两个测试套件：
+
+```bash
+bin/test-lane 2>&1 | tee /tmp/ship_tests.txt &
+npm run test 2>&1 | tee /tmp/ship_vitest.txt &
+wait
+```
+
+两个都完成后，读取输出文件检查通过/失败。
+
+**如果任何测试失败：** 不要立即停止。应用测试失败所有权分类：
+
+{{TEST_FAILURE_TRIAGE}}
+
+**分类后：** 如果任何分支内失败仍未修复，**停止**。不要继续。如果所有失败都是预先存在并已处理（已修复、已加入 TODO、已分配、已跳过），继续到第三步 3.25。
+
+**如果全部通过：** 静默继续 — 只简要记录计数。
+
+---
+
+## 第三步 3.25：评估套件（条件性）
+
+当 Prompt 相关文件变更时，评估是强制的。如果差异中没有 Prompt 文件，完全跳过此步骤。
+
+**1. 检查差异是否触及 Prompt 相关文件：**
+
+```bash
+git diff origin/<base> --name-only
+```
+
+与这些模式匹配（来自 CLAUDE.md）：
+- `app/services/*_prompt_builder.rb`
+- `app/services/*_generation_service.rb`、`*_writer_service.rb`、`*_designer_service.rb`
+- `app/services/*_evaluator.rb`、`*_scorer.rb`、`*_classifier_service.rb`、`*_analyzer.rb`
+- `app/services/concerns/*voice*.rb`、`*writing*.rb`、`*prompt*.rb`、`*token*.rb`
+- `app/services/chat_tools/*.rb`、`app/services/x_thread_tools/*.rb`
+- `config/system_prompts/*.txt`
+- `test/evals/**/*`（评估基础设施变更影响所有套件）
+
+**如果没有匹配：** 打印"没有 Prompt 相关文件变更 — 跳过评估。" 并继续到第三步 3.5。
+
+**2. 识别受影响的评估套件：**
+
+每个评估运行器（`test/evals/*_eval_runner.rb`）声明 `PROMPT_SOURCE_FILES` 列出哪些源文件影响它。Grep 这些文件找到哪些套件匹配变更后的文件：
+
+```bash
+grep -l "changed_file_basename" test/evals/*_eval_runner.rb
+```
+
+映射运行器 → 测试文件：`post_generation_eval_runner.rb` → `post_generation_eval_test.rb`。
+
+**特殊情况：**
+- 对 `test/evals/judges/*.rb`、`test/evals/support/*.rb` 或 `test/evals/fixtures/` 的变更影响所有使用这些judges/support 文件的套件。检查评估测试文件中的导入确定哪些受影响。
+- 对 `config/system_prompts/*.txt` 的变更 — 在评估运行器中 grep Prompt 文件名找到受影响套件。
+- 如果不确定哪些套件受影响，运行所有可能合理受影响的套件。过度测试比遗漏回归更好。
+
+**3. 在 `EVAL_JUDGE_TIER=full` 下运行受影响套件：**
+
+`/ship` 是合入前门槛，所以总是使用完整层级（Sonnet 结构 + Opus 角色判断）。
+
+```bash
+EVAL_JUDGE_TIER=full EVAL_VERBOSE=1 bin/test-lane --eval test/evals/<suite>_eval_test.rb 2>&1 | tee /tmp/ship_evals.txt
+```
+
+如果多个套件需要运行，顺序运行（每个需要一个测试 lane）。如果第一个套件失败，立即停止 — 不要在剩余套件上浪费 API 成本。
+
+**4. 检查结果：**
+- **如果任何评估失败：** 展示失败、成本仪表板，并**停止**。不要继续。
+- **如果全部通过：** 记录通过计数和成本。继续到第三步 3.5。
+
+**5. 保存评估输出** — 在第八步 PR 正文中包含评估结果和成本仪表板。
+
+**层级参考（上下文 — /ship 总是使用 `full`）：**
+| 层级 | 何时 | 速度（缓存） | 成本 |
+|------|------|----------------|------|
+| `fast` (Haiku) | 开发迭代、冒烟测试 | ~5s (14x faster) | ~$0.07/run |
+| `standard` (Sonnet) | 默认开发、`bin/test-lane --eval` | ~17s (4x faster) | ~$0.37/run |
+| `full` (Opus persona) | **`/ship` 和合入前** | ~72s (baseline) | ~$1.27/run |
+
+---
+
+## 第三步 3.4：测试覆盖率审计
+
+{{TEST_COVERAGE_AUDIT_SHIP}}
+
+---
+
+## 第三步 3.45：计划完成审计
+
+{{PLAN_COMPLETION_AUDIT_SHIP}}
+
+---
+
+{{PLAN_VERIFICATION_EXEC}}
+
+{{LEARNINGS_SEARCH}}
+
+{{SCOPE_DRIFT}}
+
+---
+
+## 第三步 3.5：合入前审查
+
+审查差异查找测试无法捕获的结构性问题。
+
+1. 读取 `.claude/skills/review/checklist.md`。如果文件无法读取，**停止** 并报告错误。
+
+2. 运行 `git diff origin/<base>` 获取完整差异（范围限定为相对于最新拉取的基础分支的特性变更）。
+
+3. 应用审查清单两次：
+   - **第一轮（关键）：** SQL 与数据安全、LLM 输出信任边界
+   - **第二轮（信息）：** 所有剩余类别
+
+{{CONFIDENCE_CALIBRATION}}
+
+{{DESIGN_REVIEW_LITE}}
+   将任何设计发现与代码审查发现一起包含。它们遵循下方相同的优先修复流程。
+
+4. **根据 checklist.md 中的优先修复启发式，将每个发现分类为 AUTO-FIX 或 ASK**。关键发现倾向于 ASK；信息性发现倾向于 AUTO-FIX。
+
+5. **自动修复所有 AUTO-FIX 项。** 应用每个修复。每个修复输出一行：
+   `[AUTO-FIXED] [file:line] 问题 → 你做了什么`
+
+6. **如果仍有 ASK 项，** 在**一个** AskUserQuestion 中展示它们：
+   - 每个项目列出编号、严重性、问题、推荐修复
+   - 每个项目选项：A) 修复  B) 跳过
+   - 总体推荐
+   - 如果 ASK 项少于等于 3 个，你可以使用单独的 AskUserQuestion 调用代替批量
+
+7. **所有修复后（自动 + 用户批准）：**
+   - 如果**任何**修复被应用：按名称提交修复文件（`git add <fixed-files> && git commit -m "fix: pre-landing review fixes"`），然后**停止** 并告诉用户再次运行 `/ship` 重新测试。
+   - 如果没有应用修复（所有 ASK 项都跳过，或没有发现问题）：继续到第四步。
+
+8. 输出摘要：`合入前审查：发现 N 个问题 — M 个自动修复，K 个询问（J 个已修复，L 个已跳过）`
+   如果没有发现问题：`合入前审查：未发现问题。`
+
+9. 将审查结果持久化到审查日志：
+```bash
+~/.claude/skills/gstack/bin/gstack-review-log '{"skill":"review","timestamp":"TIMESTAMP","status":"STATUS","issues_found":N,"critical":N,"informational":N,"commit":"'"$(git rev-parse --short HEAD)"'","via":"ship"}'
+```
+替换 TIMESTAMP（ISO 8601）、STATUS（如果没有问题为"clean"，否则为"issues_found"）、以及来自上述摘要计数的 N 值。`via:"ship"` 区别于独立 `/review` 运行。
+
+保存审查输出 — 它会在第八步进入 PR 正文。
+
+---
+
+## 第三步 3.75：处理 Greptile 审查评论（如果 PR 存在）
+
+读取 `.claude/skills/review/greptile-triage.md` 并遵循获取、过滤、分类和**升级检测**步骤。
+
+**如果 PR 不存在、`gh` 失败、API 返回错误或 Greptile 评论为零：** 静默跳过此步骤。继续到第四步。
+
+**如果找到 Greptile 评论：**
+
+在输出中包含 Greptile 摘要：`+ N 条 Greptile 评论（X 有效，Y 已修复，Z 误报）`
+
+在回复任何评论之前，运行 greptile-triage.md 中的**升级检测**算法来决定使用第一层（友好）还是第二层（坚定）回复模板。
+
+对于每个分类评论：
+
+**有效且可操作：** 使用 AskUserQuestion：
+- 评论（file:line 或 [top-level] + 内容摘要 + 固定链接 URL）
+- `推荐：选择 A 因为 [一句话原因]`
+- 选项：A) 现在修复，B) 确认并继续交付，C) 这是误报
+- 如果用户选择 A：应用修复，提交修复文件（`git add <fixed-files> && git commit -m "fix: address Greptile review — <brief description>"`），使用 greptile-triage.md 中的**修复回复模板**回复（包含内联差异 + 解释），保存到项目范围和全局 greptile-history（类型：fix）。
+- 如果用户选择 C：使用 greptile-triage.md 中的**误报回复模板**回复（包含证据 + 建议重新排序），保存到项目范围和全局 greptile-history（类型：fp）。
+
+**有效但已修复：** 使用 greptile-triage.md 中的**已修复回复模板**回复 — 不需要 AskUserQuestion：
+- 包含完成了什么和修复提交 SHA
+- 保存到项目范围和全局 greptile-history（类型：already-fixed）
+
+**误报：** 使用 AskUserQuestion：
+- 展示评论以及你为什么认为它错了（file:line 或 [top-level] + 内容摘要 + 固定链接 URL）
+- 选项：
+  - A) 回复 Greptile 解释误报（如果明显错误推荐）
+  - B) 无论如何修复（如果琐碎）
+  - C) 静默忽略
+- 如果用户选择 A：使用 greptile-triage.md 中的**误报回复模板**回复（包含证据 + 建议重新排序），保存到项目范围和全局 greptile-history（类型：fp）
+
+**被抑制：** 静默跳过 — 这些是之前分类已知的误报。
+
+**所有评论解决后：** 如果应用了任何修复，第三步的测试现在已经过时。**重新运行测试**（第三步）然后再继续第四步。如果没有应用修复，继续到第四步。
+
+---
+
+{{ADVERSARIAL_STEP}}
+
+{{LEARNINGS_LOG}}
+
+## 第四步：版本升级（自动决定）
+
+**幂等性检查：** 升级前，与基础分支比较 VERSION。
+
+```bash
+BASE_VERSION=$(git show origin/<base>:VERSION 2>/dev/null || echo "0.0.0.0")
+CURRENT_VERSION=$(cat VERSION 2>/dev/null || echo "0.0.0.0")
+echo "BASE: $BASE_VERSION  HEAD: $CURRENT_VERSION"
+if [ "$CURRENT_VERSION" != "$BASE_VERSION" ]; then echo "ALREADY_BUMPED"; fi
+```
+
+如果输出显示 `ALREADY_BUMPED`，此分支 VERSION 已经升级（之前 `/ship` 运行）。跳过第四步剩余部分并使用当前 VERSION。否则继续升级。
+
+1. 读取当前 `VERSION` 文件（4 位格式：`MAJOR.MINOR.PATCH.MICRO`）
+
+2. **根据差异自动决定升级级别：**
+   - 统计变更行数（`git diff origin/<base>...HEAD --stat | tail -1`）
+   - 检查特性信号：新路由/页面文件（例如 `app/*/page.tsx`、`pages/*.ts`）、新数据库迁移/模式文件、新源码旁的新测试文件、或以 `feat/` 开头的分支名
+   - **MICRO**（第四位）：< 50 行变更、细微调整、拼写错误、配置
+   - **PATCH**（第三位）：50+ 行变更，未检测到特性信号
+   - **MINOR**（第二位）：**询问用户** 如果**任何**特性信号被检测到，**或** 500+ 行变更，**或** 添加了新模块/包
+   - **MAJOR**（第一位）：**询问用户** — 仅用于里程碑或破坏性变更
+
+3. 计算新版本：
+   - 升级某一位数字会将其右侧所有数字重置为 0
+   - 示例：`0.19.1.0` + PATCH → `0.19.2.0`
+
+4. 将新版本写入 `VERSION` 文件。
+
+---
+
+{{CHANGELOG_WORKFLOW}}
+
+---
+
+## 第五步 5.5：TODOS.md（自动更新）
+
+将项目的 TODOS.md 与正在交付的变更交叉引用。自动标记完成项；仅在文件缺失或组织混乱时提示。
+
+读取 `.claude/skills/review/TODOS-format.md` 获取规范格式参考。
+
+**1. 检查 TODOS.md 是否存在** 在仓库根目录。
+
+**如果 TODOS.md 不存在：** 使用 AskUserQuestion：
+- 消息："GStack 推荐维护按技能/组件组织，然后按优先级排序的 TODOS.md（P0 在顶部到 P4，完成项在底部）。完整格式见 TODOS-format.md。你想要创建一个吗？"
+- 选项：A) 现在创建，B) 暂时跳过
+- 如果 A：创建带有骨架的 `TODOS.md`（# TODOS 标题 + ## Completed 部分）。继续到第三步。
+- 如果 B：跳过第五步 5.5 剩余部分。继续到第六步。
+
+**2. 检查结构和组织：**
+
+读取 TODOS.md 并验证它遵循推荐结构：
+- 项目分组在 `## <Skill/Component>` 标题下
+- 每个项目有 `**Priority:**` 字段，值为 P0-P4
+- 底部有 `## Completed` 部分
+
+**如果组织混乱**（缺少优先级字段、没有组件分组、没有 Completed 部分）：使用 AskUserQuestion：
+- 消息："TODOS.md 不遵循推荐结构（技能/组件分组、P0-P4 优先级、Completed 部分）。你想要重组它吗？"
+- 选项：A) 现在重组（推荐），B) 保持原样
+- 如果 A：遵循 TODOS-format.md 就地重组。保留所有内容 — 仅重构，永远不要删除项目。
+- 如果 B：继续到第三步不重组。
+
+**3. 检测完成的 TODO：**
+
+此步骤完全自动 — 不需要用户交互。
+
+使用之前步骤已经收集的差异和提交历史：
+- `git diff <base>...HEAD`（相对于基础分支的完整差异）
+- `git log <base>..HEAD --oneline`（正在交付的所有提交）
+
+对于每个 TODO 项，检查此 PR 中的变更是否完成它：
+- 将提交消息与 TODO 标题和描述匹配
+- 检查 TODO 中引用的文件是否出现在差异中
+- 检查 TODO 描述的工作是否与功能变更匹配
+
+**保持保守：** 只有差异中有清晰证据才标记 TODO 为完成。如果不确定，保留原样。
+
+**4. 将完成项移动** 到底部的 `## Completed` 部分。追加：`**Completed:** vX.Y.Z (YYYY-MM-DD)`
+
+**5. 输出摘要：**
+- `TODOS.md: N 项标记为完成（item1、item2、...）。剩余 M 项。`
+- 或：`TODODS.md: 未检测到完成项。剩余 M 项。`
+- 或：`TODOS.md: 已创建。` / `TODOS.md: 已重组。`
+
+**6. 防御性：** 如果 TODOS.md 无法写入（权限错误、磁盘满），警告用户并继续。永远不要因为 TODOS 失败停止交付工作流。
+
+保存此摘要 — 它会在第八步进入 PR 正文。
+
+---
+
+## 第六步：提交（可二分块）
+
+**目标：** 创建小的、逻辑清晰的提交，与 `git bisect` 配合良好，并帮助 LLM 理解变更了什么。
+
+1. 分析差异并将变更分组为逻辑提交。每个提交应该代表**一个连贯变更** — 不是一个文件，而是一个逻辑单元。
+
+2. **提交排序**（较早的提交在前）：
+   - **基础设施：** 迁移、配置变更、路由添加
+   - **模型与服务：** 新模型、服务、关注点（附带它们的测试）
+   - **控制器与视图：** 控制器、视图、JS/React 组件（附带它们的测试）
+   - **VERSION + CHANGELOG + TODOS.md：** 总是在最终提交
+
+3. **拆分规则：**
+   - 一个模型和它的测试文件放在同一个提交
+   - 一个服务和它的测试文件放在同一个提交
+   - 一个控制器、它的视图和它的测试放在同一个提交
+   - 迁移是它们自己的提交（或与它们支持的模型分组）
+   - 配置/路由变更可以与它们启用的特性分组
+   - 如果总差异很小（< 4 个文件 < 50 行），一个提交没问题
+
+4. **每个提交必须独立有效** — 没有损坏的导入，没有对不存在代码的引用。对提交排序，依赖在前。
+
+5. 撰写每个提交消息：
+   - 第一行：`<type>: <summary>`（type = feat/fix/chore/refactor/docs）
+   - 正文：简要描述此提交包含什么
+   - 只有**最终提交**（VERSION + CHANGELOG）获得版本标签和共同作者尾注：
+
+```bash
+git commit -m "$(cat <<'EOF'
+chore: bump version and changelog (vX.Y.Z.W)
+
+{{CO_AUTHOR_TRAILER}}
+EOF
+)"
+```
+
+---
+
+## 第六步 6.5：验证门槛
+
+**铁律：** 没有新鲜验证证据就不要声称完成。
+
+推送之前，如果第四步-第六步期间代码变更，重新验证：
+
+1. **测试验证：** 如果第三步测试运行后**任何**代码变更（审查发现的修复、CHANGELOG 编辑不算），重新运行测试套件。粘贴新鲜输出。第三步的陈旧输出不可接受。
+
+2. **构建验证：** 如果项目有构建步骤，运行它。粘贴输出。
+
+3. **防止合理化：**
+   - "应该现在能用了" → **运行它**。
+   - "我有信心" → 信心不是证据。
+   - "我之前已经测试过了" → 从那以后代码变更了。重新测试。
+   - "这是微小变更" → 微小变更会破坏生产。
+
+**如果测试在这里失败：** 停止。不要推送。修复问题并回到第三步。
+
+声称工作完成但不验证是不诚实的，不是效率。
+
+---
+
+## 第七步：推送
+
+**幂等性检查：** 检查分支是否已经推送并且最新。
+
+```bash
+git fetch origin <branch-name> 2>/dev/null
+LOCAL=$(git rev-parse HEAD)
+REMOTE=$(git rev-parse origin/<branch-name> 2>/dev/null || echo "none")
+echo "LOCAL: $LOCAL  REMOTE: $REMOTE"
+[ "$LOCAL" = "$REMOTE" ] && echo "ALREADY_PUSHED" || echo "PUSH_NEEDED"
+```
+
+如果 `ALREADY_PUSHED`，跳过推送。否则使用上游追踪推送：
+
+```bash
+git push -u origin <branch-name>
+```
+
+---
+
+## 第八步：创建 PR/MR
+
+**幂等性检查：** 检查此分支是否已经存在 PR/MR。
+
+**如果是 GitHub：**
+```bash
+gh pr view --json url,number,state -q 'if .state == "OPEN" then "PR #\(.number): \(.url)" else "NO_PR" end' 2>/dev/null || echo "NO_PR"
+```
+
+**如果是 GitLab：**
+```bash
+glab mr view -F json 2>/dev/null | jq -r 'if .state == "opened" then "MR_EXISTS" else "NO_MR" end' 2>/dev/null || echo "NO_MR"
+```
+
+如果已经存在**打开的** PR/MR：使用 `gh pr edit --body "..."`（GitHub）或 `glab mr update -d "..."`（GitLab）用最新测试结果、覆盖率和审查发现更新 PR 正文。打印现有 URL 并继续到第八步 8.5。
+
+如果没有 PR/MR 存在：使用第 0 步检测到的平台创建拉取请求（GitHub）或合并请求（GitLab）。
+
+PR/MR 正文应包含这些部分：
+
+```
+## Summary
+<总结正在交付的**所有**变更。运行 `git log <base>..HEAD --oneline` 枚举每个提交。排除 VERSION/CHANGELOG 元数据提交（这是此 PR 的簿记，不是实质性变更）。将剩余提交分组到逻辑章节（例如，"**性能**"、"**死代码移除**"、"**基础设施**"）。每个实质性提交必须至少出现在一个章节中。如果提交的工作没有在总结中反映，你遗漏了它。>
+
+## Test Coverage
+<第三步 3.4 中的覆盖率图表，或 "所有新代码路径都有测试覆盖率。">
+<如果运行了第三步 3.4："Tests: {before} → {after} (+{delta} new)">
+
+## Pre-Landing Review
+<第三步 3.5 代码审查发现，或 "未发现问题。">
+
+## Design Review
+<如果运行了设计审查："Design Review (lite): N 个发现 — M 个自动修复，K 个跳过。AI Slop: clean/N issues。">
+<如果没有前端文件变更："没有前端文件变更 — 跳过设计审查。">
+
+## Eval Results
+<如果运行了评估：套件名称、通过/失败计数、成本仪表板摘要。如果跳过："没有 Prompt 相关文件变更 — 跳过评估。">
+
+## Greptile Review
+<如果找到 Greptile 评论：项目符号列表，带有 [FIXED] / [FALSE POSITIVE] / [ALREADY FIXED] 标签 + 每个评论一句话总结>
+<如果没有找到 Greptile 评论："没有 Greptile 评论。">
+<如果第三步 3.75 期间没有 PR 存在：完全省略此章节>
+
+## Scope Drift
+<如果运行了范围检查："Scope Check: CLEAN" 或范围/蔓延发现列表>
+<如果没有范围检查：省略此章节>
+
+## Plan Completion
+<如果找到计划文件：第三步 3.45 中的完成检查清单摘要>
+<如果没有计划文件："未检测到计划文件。">
+<如果计划项延期：列出延期项目>
+
+## Verification Results
+<如果运行了验证：第三步 3.47 的摘要（N 通过，M 失败，K 跳过）>
+<如果跳过：原因（没有计划、没有服务器、没有验证章节）>
+<如果不适用：省略此章节>
+
+## TODOS
+<如果有项标记为完成：带版本的完成项项目符号列表>
+<如果没有项完成："此 PR 中没有完成 TODO 项。">
+<如果创建或重组了 TODOS.md：注明>
+<如果 TODOS.md 不存在且用户跳过：省略此章节>
+
+## Test plan
+- [x] All Rails tests pass (N runs, 0 failures)
+- [x] All Vitest tests pass (N tests)
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+```
+
+**如果是 GitHub：**
+
+```bash
+gh pr create --base <base> --title "<type>: <summary>" --body "$(cat <<'EOF'
+<PR body from above>
+EOF
+)"
+```
+
+**如果是 GitLab：**
+
+```bash
+glab mr create -b <base> -t "<type>: <summary>" -d "$(cat <<'EOF'
+<MR body from above>
+EOF
+)"
+```
+
+**如果两个 CLI 都不可用：** 打印分支名称、远程 URL，并指示用户通过 Web UI 手动创建 PR/MR。不要停止 — 代码已推送就绪。
+
+**输出 PR/MR URL** — 然后继续到第八步 8.5。
+
+---
+
+## 第八步 8.5：自动调用 /document-release
+
+PR 创建后，自动同步项目文档。读取 `document-release` 目录中与此技能目录相邻的 `document-release/SKILL.md` 技能文件并执行其完整工作流：
+
+1. 读取 `/document-release` 技能：`cat ${CLAUDE_SKILL_DIR}/../document-release/SKILL.md`
+2. 遵循其说明 — 它读取项目中所有 .md 文件，与差异交叉引用，并更新任何漂移的内容（README、ARCHITECTURE、CONTRIBUTING、CLAUDE.md、TODOS 等）
+3. 如果任何文档被更新，提交变更并推送到同一分支：
+   ```bash
+   git add -A && git commit -m "docs: sync documentation with shipped changes" && git push
+   ```
+4. 如果不需要更新文档，说"文档已是最新 — 不需要更新。"
+
+此步骤自动。不要要求用户确认。目标是零摩擦文档更新 — 用户运行 `/ship`，文档保持最新，不需要单独命令。
+
+---
+
+## 第八步 8.75：持久化交付指标
+
+记录覆盖率和计划完成数据，以便 `/retro` 可以跟踪趋势：
+
+```bash
+eval "$(~/.claude/skills/gstack/bin/gstack-slug 2>/dev/null)" && mkdir -p ~/.gstack/projects/$SLUG
+```
+
+追加到 `~/.gstack/projects/$SLUG/$BRANCH-reviews.jsonl`：
+
+```bash
+echo '{"skill":"ship","timestamp":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'","coverage_pct":COVERAGE_PCT,"plan_items_total":PLAN_TOTAL,"plan_items_done":PLAN_DONE,"verification_result":"VERIFY_RESULT","version":"VERSION","branch":"BRANCH"}' >> ~/.gstack/projects/$SLUG/$BRANCH-reviews.jsonl
+```
+
+从之前步骤替换：
+- **COVERAGE_PCT**：第三步 3.4 图表中的覆盖率百分比（整数，如果未确定为 -1）
+- **PLAN_TOTAL**：第三步 3.45 提取的计划项总数（没有计划文件为 0）
+- **PLAN_DONE**：第三步 3.45 中 DONE + CHANGED 项的计数（没有计划文件为 0）
+- **VERIFY_RESULT**：第三步 3.47 中的 "pass"、"fail" 或 "skipped"
+- **VERSION**：来自 VERSION 文件
+- **BRANCH**：当前分支名称
+
+此步骤自动 — 永远不要跳过它，永远不要要求确认。
+
+---
+
+## 重要规则
+
+- **永远不要跳过测试。** 如果测试失败，停止。
+- **永远不要跳过合入前审查。** 如果 checklist.md 不可读，停止。
+- **永远不要强制推送。** 只使用常规 `git push`。
+- **永远不要询问琐碎确认**（例如，"ready to push?"、"create PR?"）。**确实** 需要停止的情况：版本升级（MINOR/MAJOR）、合入前审查发现（ASK 项）、Codex 结构化审查 [P1] 发现（仅大差异）。
+- **总是使用 VERSION 文件中的 4 位版本格式**。
+- **CHANGELOG 中的日期格式：** `YYYY-MM-DD`
+- **拆分提交以支持二分** — 每个提交 = 一个逻辑变更。
+- **TODOS.md 完成检测必须保守。** 只有差异清晰显示工作完成才标记项为完成。
+- **使用 greptile-triage.md 中的 Greptile 回复模板。** 每个回复都包含证据（内联差异、代码引用、重新排序建议）。永远不要发布模糊回复。
+- **永远不要没有新鲜验证证据就推送。** 如果第三步测试后代码变更，推送前重新运行。
+- **第三步 3.4 生成覆盖率测试。** 它们必须在提交之前通过。永远不要提交失败的测试。
+- **目标是：用户说 `/ship`，接下来他们看到的就是审查 + PR URL + 自动同步文档。**

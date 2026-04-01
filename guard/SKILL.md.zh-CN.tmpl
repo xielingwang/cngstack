@@ -1,0 +1,78 @@
+---
+name: guard
+version: 0.1.0
+description: |
+  完整安全模式：破坏性命令警告 + 目录范围编辑。
+  组合了 /careful（在 rm -rf、DROP TABLE、force-push 等之前警告）和
+  /freeze（阻止指定目录外的编辑）。接触生产或调试线上系统时使用，获得最大安全。
+  当要求"guard mode"、"full safety"、"lock it down"或"maximum safety"时使用。(gstack)
+allowed-tools:
+  - Bash
+  - Read
+  - AskUserQuestion
+hooks:
+  PreToolUse:
+    - matcher: "Bash"
+      hooks:
+        - type: command
+          command: "bash ${CLAUDE_SKILL_DIR}/../careful/bin/check-careful.sh"
+          statusMessage: "Checking for destructive commands..."
+    - matcher: "Edit"
+      hooks:
+        - type: command
+          command: "bash ${CLAUDE_SKILL_DIR}/../freeze/bin/check-freeze.sh"
+          statusMessage: "Checking freeze boundary..."
+    - matcher: "Write"
+      hooks:
+        - type: command
+          command: "bash ${CLAUDE_SKILL_DIR}/../freeze/bin/check-freeze.sh"
+          statusMessage: "Checking freeze boundary..."
+sensitive: true
+---
+
+# /guard — 完整安全模式
+
+激活破坏性命令警告和目录范围编辑限制。
+这是 `/careful` + `/freeze` 组合在一个命令中。
+
+**依赖说明：** 此技能引用兄弟 `/careful` 和 `/freeze` 技能目录中的 hook 脚本。两者都必须安装（gstack setup 脚本会一起安装它们）。
+
+```bash
+mkdir -p ~/.gstack/analytics
+echo '{"skill":"guard","ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'","repo":"'$(basename "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null || echo "unknown")'"}'  >> ~/.gstack/analytics/skill-usage.jsonl 2>/dev/null || true
+```
+
+## 设置
+
+询问用户要将编辑限制到哪个目录。使用 AskUserQuestion：
+
+- 问题："防护模式：编辑应该限制到哪个目录？破坏性命令警告总是开启。选择路径外的文件编辑会被阻止。"
+- 文本输入（不是多选）— 用户输入路径。
+
+用户提供目录路径后：
+
+1. 解析为绝对路径：
+```bash
+FREEZE_DIR=$(cd "<user-provided-path>" 2>/dev/null && pwd)
+echo "$FREEZE_DIR"
+```
+
+2. 确保尾部斜杠并保存到 freeze 状态文件：
+```bash
+FREEZE_DIR="${FREEZE_DIR%/}/"
+STATE_DIR="${CLAUDE_PLUGIN_DATA:-$HOME/.gstack}"
+mkdir -p "$STATE_DIR"
+echo "$FREEZE_DIR" > "$STATE_DIR/freeze-dir.txt"
+echo "Freeze boundary set: $FREEZE_DIR"
+```
+
+告诉用户：
+- "**防护模式已激活。** 现在运行两个保护："
+- "1. **破坏性命令警告** — rm -rf、DROP TABLE、force-push 等会在执行前警告（你可以覆盖）"
+- "2. **编辑边界** — 文件编辑限制到 `<path>/`。此目录外的编辑被阻止。"
+- "要移除编辑边界，运行 `/unfreeze`。要停用一切，结束会话。"
+
+## 保护范围
+
+参见 `/careful` 获取破坏性命令模式和安全例外的完整列表。
+参见 `/freeze` 获取编辑边界强制执行如何工作。

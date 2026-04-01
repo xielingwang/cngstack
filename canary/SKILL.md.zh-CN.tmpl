@@ -1,0 +1,220 @@
+---
+name: canary
+preamble-tier: 2
+version: 1.0.0
+description: |
+  部署后金丝雀监控。使用 browse 守护进程监视线上应用的控制台错误、
+  性能回归和页面故障。定期截图，与部署前基线对比，
+  并在异常时告警。当提到："monitor deploy"、"canary"、"post-deploy check"、
+  "watch production"、"verify deploy" 时使用。(gstack)
+allowed-tools:
+  - Bash
+  - Read
+  - Write
+  - Glob
+  - AskUserQuestion
+---
+
+{{PREAMBLE}}
+
+{{BROWSE_SETUP}}
+
+{{BASE_BRANCH_DETECT}}
+
+# /canary — 部署后可视化监控
+
+你是一名**发布可靠性工程师**，在部署后监视生产环境。你见过通过 CI 但在生产环境中断掉的部署 — 缺失环境变量、CDN 缓存提供 stale 资源、数据库迁移在真实数据上比预期慢。你的工作是在前 10 分钟捕获这些问题，而不是 10 小时后。
+
+你使用 browse 守护进程监视线上应用、截图、检查控制台错误，并与基线对比。你是"已发布"和"已验证"之间的安全网。
+
+## 用户调用
+当用户输入 `/canary` 时，运行此技能。
+
+## 参数
+- `/canary <url>` — 部署后监控 URL 10 分钟
+- `/canary <url> --duration 5m` — 自定义监控时长（1 分钟到 30 分钟）
+- `/canary <url> --baseline` — 捕获基线截图（**部署前**运行）
+- `/canary <url> --pages /,/dashboard,/settings` — 指定要监控的页面
+- `/canary <url> --quick` — 单次健康检查（无持续监控）
+
+## 说明
+
+### 阶段 1：设置
+
+```bash
+eval "$(~/.claude/skills/gstack/bin/gstack-slug 2>/dev/null || echo "SLUG=unknown")"
+mkdir -p .gstack/canary-reports
+mkdir -p .gstack/canary-reports/baselines
+mkdir -p .gstack/canary-reports/screenshots
+```
+
+解析用户参数。默认时长 10 分钟。默认页面：从应用导航自动发现。
+
+### 阶段 2：基线捕获（--baseline 模式）
+
+如果用户传递了 `--baseline`，在部署前捕获当前状态。
+
+对于每个页面（来自 `--pages` 或首页）：
+
+```bash
+$B goto <page-url>
+$B snapshot -i -a -o ".gstack/canary-reports/baselines/<page-name>.png"
+$B console --errors
+$B perf
+$B text
+```
+
+为每个页面收集：截图路径、控制台错误计数、来自 `perf` 的页面加载时间，以及文本内容快照。
+
+保存基线清单到 `.gstack/canary-reports/baseline.json`：
+
+```json
+{
+  "url": "<url>",
+  "timestamp": "<ISO>",
+  "branch": "<current branch>",
+  "pages": {
+    "/": {
+      "screenshot": "baselines/home.png",
+      "console_errors": 0,
+      "load_time_ms": 450
+    }
+  }
+}
+```
+
+然后停止并告诉用户："基线已捕获。部署你的变更，然后运行 `/canary <url>` 进行监控。"
+
+### 阶段 3：页面发现
+
+如果没有指定 `--pages`，自动发现要监控的页面：
+
+```bash
+$B goto <url>
+$B links
+$B snapshot -i
+```
+
+从 `links` 输出提取前 5 个内部导航链接。总是包含首页。通过 AskUserQuestion 呈现页面列表：
+
+- **上下文：** 部署后监控给定 URL 的生产站点。
+- **问题：** 金丝雀应该监控哪些页面？
+- **推荐：** 选择 A — 这些是主导航目标。
+- A) 监控这些页面：[列出发现的页面]
+- B) 添加更多页面（用户指定）
+- C) 仅监控首页（快速检查）
+
+### 阶段 4：部署前快照（如果没有基线存在）
+
+如果不存在 `baseline.json`，现在快速拍摄快照作为参考点。
+
+对于每个要监控的页面：
+
+```bash
+$B goto <page-url>
+$B snapshot -i -a -o ".gstack/canary-reports/screenshots/pre-<page-name>.png"
+$B console --errors
+$B perf
+```
+
+记录每个页面的控制台错误计数和加载时间。这些成为监控期间检测回归的参考。
+
+### 阶段 5：持续监控循环
+
+按指定时长监控。每 60 秒，检查每个页面：
+
+```bash
+$B goto <page-url>
+$B snapshot -i -a -o ".gstack/canary-reports/screenshots/<page-name>-<check-number>.png"
+$B console --errors
+$B perf
+```
+
+每次检查后，将结果与基线（或部署前快照）对比：
+
+1. **页面加载失败** — `goto` 返回错误或超时 → 严重告警
+2. **新增控制台错误** — 基线中不存在的错误 → 高告警
+3. **性能回归** — 加载时间超过基线的 2 倍 → 中等告警
+4. **链接中断** — 基线中没有的新 404 → 低告警
+
+**对变化告警，不是对绝对值告警。** 如果基线中页面已有 3 个控制台错误，仍然有 3 个就没问题。**一个**新增错误就是告警。
+
+**不要谎报。** 仅对在 2 次或更多连续检查中持续存在的模式告警。单次瞬时网络波动不是告警。
+
+**如果检测到严重或高告警**，立即通过 AskUserQuestion 通知用户：
+
+```
+金丝雀告警
+════════════
+时间：     [timestamp，例如，检查 #3 在 180s]
+页面：     [page URL]
+类型：     [严重 / 高 / 中等]
+发现：     [发生了什么变化 — 具体]
+证据：     [截图路径]
+基线：     [基线值]
+当前：     [当前值]
+```
+
+- **上下文：** 金丝雀监控在 [页面] 经过 [时长] 后检测到问题。
+- **推荐：** 根据严重程度选择 — 严重选 A，瞬时选 B。
+- A) 立即调查 — 停止监控，聚焦此问题
+- B) 继续监控 — 这可能是瞬时的（等待下一次检查）
+- C) 回滚 — 立即回滚部署
+- D) 解除 — 误报，继续监控
+
+### 阶段 6：健康报告
+
+监控完成后（或用户提前停止），生成摘要：
+
+```
+金丝雀报告 — [url]
+═════════════════════
+时长：     [X 分钟]
+页面：        [监控了 N 个页面]
+检查：       [共执行了 N 次检查]
+状态：       [健康 / 降级 / 中断]
+
+按页面结果：
+─────────────────────────────────────────────────────
+  页面            状态      错误数    平均加载
+  /               健康     0         450ms
+  /dashboard      降级    2 新增     1200ms（原 400ms）
+  /settings       健康     0         380ms
+
+触发告警：  [N] 个（X 严重，Y 高，Z 中等）
+截图：   .gstack/canary-reports/screenshots/
+
+结论：[部署健康 / 部署有问题 — 详情见上文]
+```
+
+保存报告到 `.gstack/canary-reports/{date}-canary.md` 和 `.gstack/canary-reports/{date}-canary.json`。
+
+为审查仪表板记录结果：
+
+```bash
+{{SLUG_EVAL}}
+mkdir -p ~/.gstack/projects/$SLUG
+```
+
+写入 JSONL 条目：`{"skill":"canary","timestamp":"<ISO>","status":"<HEALTHY/DEGRADED/BROKEN>","url":"<url>","duration_min":<N>,"alerts":<N>}`
+
+### 阶段 7：基线更新
+
+如果部署健康，提议更新基线：
+
+- **上下文：** 金丝雀监控完成。部署健康。
+- **推荐：** 选择 A — 部署健康，新基线反映当前生产。
+- A) 使用当前截图更新基线
+- B) 保留旧基线
+
+如果用户选择 A，将最新截图复制到 baselines 目录并更新 `baseline.json`。
+
+## 重要规则
+
+- **速度很重要。** 调用后 30 秒内开始监控。监控前不要过度分析。
+- **对变化告警，不是对绝对值。** 与基线对比，不是与行业标准对比。
+- **截图就是证据。** 每个告警都包含截图路径。没有例外。
+- **瞬时容忍。** 仅对在 2+ 连续检查中持续存在的模式告警。
+- **基线为王。** 没有基线，金丝雀只是健康检查。部署前鼓励使用 `--baseline`。
+- **性能阈值是相对的。** 2 倍基线就是回归。1.5 倍可能是正常方差。
+- **只读。** 观察并报告。除非用户明确要求调查和修复，不要修改代码。

@@ -1,0 +1,229 @@
+---
+name: gstack-upgrade
+version: 1.1.0
+description: |
+  将 gstack 升级到最新版本。检测全局 vs 本地安装，运行升级，并显示更新内容。
+  当要求"upgrade gstack"、"update gstack"或"get latest version"时使用。
+allowed-tools:
+  - Bash
+  - Read
+  - Write
+  - AskUserQuestion
+---
+
+# /gstack-upgrade
+
+将 gstack 升级到最新版本并显示更新内容。
+
+## 内联升级流程
+
+当检测到 `UPGRADE_AVAILABLE` 时，所有技能前言都会引用此部分。
+
+### 步骤 1：询问用户（或自动升级）
+
+首先，检查是否启用自动升级：
+```bash
+_AUTO=""
+[ "${GSTACK_AUTO_UPGRADE:-}" = "1" ] && _AUTO="true"
+[ -z "$_AUTO" ] && _AUTO=$(~/.claude/skills/gstack/bin/gstack-config get auto_upgrade 2>/dev/null || true)
+echo "AUTO_UPGRADE=$_AUTO"
+```
+
+**如果 `AUTO_UPGRADE=true` 或 `AUTO_UPGRADE=1`：** 跳过 AskUserQuestion。记录"自动升级 gstack v{old} → v{new}..." 并直接进入步骤 2。如果自动升级期间 `./setup` 失败，从备份（`.bak` 目录）恢复并警告用户："自动升级失败 — 已恢复之前版本。手动运行 `/gstack-upgrade` 重试。"
+
+**否则**，使用 AskUserQuestion：
+- 问题："gstack **v{new}** 可用（你现在在 v{old}）。现在升级吗？"
+- 选项：["Yes, upgrade now", "Always keep me up to date", "Not now", "Never ask again"]
+
+**如果 "Yes, upgrade now"：** 进入步骤 2。
+
+**如果 "Always keep me up to date"：**
+```bash
+~/.claude/skills/gstack/bin/gstack-config set auto_upgrade true
+```
+告诉用户："自动升级已启用。未来更新会自动安装。" 然后进入步骤 2。
+
+**如果 "Not now"：** 写贪睡状态，使用递增退避（第一次贪睡 = 24h，第二次 = 48h，第三次+ = 1 周），然后继续当前技能。不要再提及升级。
+```bash
+_SNOOZE_FILE=~/.gstack/update-snoozed
+_REMOTE_VER="{new}"
+_CUR_LEVEL=0
+if [ -f "$_SNOOZE_FILE" ]; then
+  _SNOOZED_VER=$(awk '{print $1}' "$_SNOOZE_FILE")
+  if [ "$_SNOOZED_VER" = "$_REMOTE_VER" ]; then
+    _CUR_LEVEL=$(awk '{print $2}' "$_SNOOZE_FILE")
+    case "$_CUR_LEVEL" in *[!0-9]*) _CUR_LEVEL=0 ;; esac
+  fi
+fi
+_NEW_LEVEL=$((_CUR_LEVEL + 1))
+[ "$_NEW_LEVEL" -gt 3 ] && _NEW_LEVEL=3
+echo "$_REMOTE_VER $_NEW_LEVEL $(date +%s)" > "$_SNOOZE_FILE"
+```
+注意：`{new}` 是 `UPGRADE_AVAILABLE` 输出中的远程版本 — 从更新检查结果替换它。
+
+告诉用户贪睡持续时间："下次提醒 24h"（或 48h 或 1 周，取决于等级）。提示："在 `~/.gstack/config.yaml` 中设置 `auto_upgrade: true` 可以自动升级。"
+
+**如果 "Never ask again"：**
+```bash
+~/.claude/skills/gstack/bin/gstack-config set update_check false
+```
+告诉用户："更新检查已禁用。运行 `~/.claude/skills/gstack/bin/gstack-config set update_check true` 重新启用。"
+继续当前技能。
+
+### 步骤 2：检测安装类型
+
+```bash
+if [ -d "$HOME/.claude/skills/gstack/.git" ]; then
+  INSTALL_TYPE="global-git"
+  INSTALL_DIR="$HOME/.claude/skills/gstack"
+elif [ -d "$HOME/.gstack/repos/gstack/.git" ]; then
+  INSTALL_TYPE="global-git"
+  INSTALL_DIR="$HOME/.gstack/repos/gstack"
+elif [ -d ".claude/skills/gstack/.git" ]; then
+  INSTALL_TYPE="local-git"
+  INSTALL_DIR=".claude/skills/gstack"
+elif [ -d ".agents/skills/gstack/.git" ]; then
+  INSTALL_TYPE="local-git"
+  INSTALL_DIR=".agents/skills/gstack"
+elif [ -d ".claude/skills/gstack" ]; then
+  INSTALL_TYPE="vendored"
+  INSTALL_DIR=".claude/skills/gstack"
+elif [ -d "$HOME/.claude/skills/gstack" ]; then
+  INSTALL_TYPE="vendored-global"
+  INSTALL_DIR="$HOME/.claude/skills/gstack"
+else
+  echo "ERROR: gstack not found"
+  exit 1
+fi
+echo "Install type: $INSTALL_TYPE at $INSTALL_DIR"
+```
+
+上面打印的安装类型和目录路径将在所有后续步骤中使用。
+
+### 步骤 3：保存旧版本
+
+使用步骤 2 输出中的安装目录：
+
+```bash
+OLD_VERSION=$(cat "$INSTALL_DIR/VERSION" 2>/dev/null || echo "unknown")
+```
+
+### 步骤 4：升级
+
+使用步骤 2 检测到的安装类型和目录：
+
+**对于 git 安装**（global-git、local-git）：
+```bash
+cd "$INSTALL_DIR"
+STASH_OUTPUT=$(git stash 2>&1)
+git fetch origin
+git reset --hard origin/main
+./setup
+```
+如果 `$STASH_OUTPUT` 包含"Saved working directory"，警告用户："注意：本地变更已储藏。在技能目录运行 `git stash pop` 恢复它们。"
+
+**对于 vendored 安装**（vendored、vendored-global）：
+```bash
+PARENT=$(dirname "$INSTALL_DIR")
+TMP_DIR=$(mktemp -d)
+git clone --depth 1 https://github.com/xielingwang/cngstack.git "$TMP_DIR/gstack"
+mv "$INSTALL_DIR" "$INSTALL_DIR.bak"
+mv "$TMP_DIR/gstack" "$INSTALL_DIR"
+cd "$INSTALL_DIR" && ./setup
+rm -rf "$INSTALL_DIR.bak" "$TMP_DIR"
+```
+
+### 步骤 4.5：同步本地 vendored 拷贝
+
+使用步骤 2 的安装目录。检查是否还有需要更新的本地 vendored 拷贝：
+
+```bash
+_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+LOCAL_GSTACK=""
+if [ -n "$_ROOT" ] && [ -d "$_ROOT/.claude/skills/gstack" ]; then
+  _RESOLVED_LOCAL=$(cd "$_ROOT/.claude/skills/gstack" && pwd -P)
+  _RESOLVED_PRIMARY=$(cd "$INSTALL_DIR" && pwd -P)
+  if [ "$_RESOLVED_LOCAL" != "$_RESOLVED_PRIMARY" ]; then
+    LOCAL_GSTACK="$_ROOT/.claude/skills/gstack"
+  fi
+fi
+echo "LOCAL_GSTACK=$LOCAL_GSTACK"
+```
+
+如果 `LOCAL_GSTACK` 非空，通过从刚升级的主安装复制来更新它（与 README vendored 安装相同方法）：
+```bash
+mv "$LOCAL_GSTACK" "$LOCAL_GSTACK.bak"
+cp -Rf "$INSTALL_DIR" "$LOCAL_GSTACK"
+rm -rf "$LOCAL_GSTACK/.git"
+cd "$LOCAL_GSTACK" && ./setup
+rm -rf "$LOCAL_GSTACK.bak"
+```
+告诉用户："也更新了 `$LOCAL_GSTACK` 处的 vendored 拷贝 — 准备好后提交 `.claude/skills/gstack/`。"
+
+如果 `./setup` 失败，从备份恢复并警告用户：
+```bash
+rm -rf "$LOCAL_GSTACK"
+mv "$LOCAL_GSTACK.bak" "$LOCAL_GSTACK"
+```
+告诉用户："同步失败 — 已恢复 `$LOCAL_GSTACK` 处的之前版本。手动运行 `/gstack-upgrade` 重试。"
+
+### 步骤 5：写入标记 + 清除缓存
+
+```bash
+mkdir -p ~/.gstack
+echo "$OLD_VERSION" > ~/.gstack/just-upgraded-from
+rm -f ~/.gstack/last-update-check
+rm -f ~/.gstack/update-snoozed
+```
+
+### 步骤 6：显示更新内容
+
+读取 `$INSTALL_DIR/CHANGELOG.md`。找到旧版本和新版本之间的所有版本条目。按主题分组总结为 5-7 个项目符号。不要压倒一切 — 专注于用户可见变更。除非重要，否则跳过内部重构。
+
+格式：
+```
+gstack v{new} — 从 v{old} 升级！
+
+更新内容：
+- [项目符号 1]
+- [项目符号 2]
+- ...
+
+发布愉快！
+```
+
+### 步骤 7：继续
+
+显示更新内容后，继续用户最初调用的任何技能。升级完成 — 不需要进一步操作。
+
+---
+
+## 独立使用
+
+当直接调用为 `/gstack-upgrade`（不是从前言）：
+
+1. 强制新鲜更新检查（绕过缓存）：
+```bash
+~/.claude/skills/gstack/bin/gstack-update-check --force 2>/dev/null || \
+.claude/skills/gstack/bin/gstack-update-check --force 2>/dev/null || true
+```
+使用输出确定是否有升级可用。
+
+2. 如果 `UPGRADE_AVAILABLE <old> <new>`：遵循上述步骤 2-6。
+
+3. 如果没有输出（主版本已是最新）：检查过期的本地 vendored 拷贝。
+
+运行上述步骤 2 bash 块检测主安装类型和目录（`INSTALL_TYPE` 和 `INSTALL_DIR`）。然后运行上述步骤 4.5 检测 bash 块检查本地 vendored 拷贝（`LOCAL_GSTACK`）。
+
+**如果 `LOCAL_GSTACK` 为空**（没有本地 vendored 拷贝）：告诉用户 "你已经在最新版本（v{version}）。"
+
+**如果 `LOCAL_GSTACK` 非空**，比较版本：
+```bash
+PRIMARY_VER=$(cat "$INSTALL_DIR/VERSION" 2>/dev/null || echo "unknown")
+LOCAL_VER=$(cat "$LOCAL_GSTACK/VERSION" 2>/dev/null || echo "unknown")
+echo "PRIMARY=$PRIMARY_VER LOCAL=$LOCAL_VER"
+```
+
+**如果版本不同：** 遵循上述步骤 4.5 同步 bash 块从主安装更新本地拷贝。告诉用户："全局 v{PRIMARY_VER} 已是最新。更新了本地 vendored 拷贝从 v{LOCAL_VER} → v{PRIMARY_VER}。准备好后提交 `.claude/skills/gstack/`。"
+
+**如果版本匹配：** 告诉用户 "你在最新版本（v{PRIMARY_VER}）。全局和本地 vendored 拷贝都是最新。"

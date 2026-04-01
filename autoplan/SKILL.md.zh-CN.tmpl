@@ -1,0 +1,661 @@
+---
+name: autoplan
+preamble-tier: 3
+version: 1.0.0
+description: |
+  自动审查流水线 — 从磁盘读取完整的 CEO、设计和工程审查技能，
+  使用 6 条决策原则自动依次运行。在最终批准关口展示
+  需要判断的决策（接近的方案、模糊的范围、Codex 分歧）。
+  一条命令，输出完整审查后的计划。当要求"自动审查"、"autoplan"、"运行所有审查"、
+  "自动审查这个计划"或"帮我做决定"时使用。
+  当用户有一个计划文件想要运行完整审查流程而不需要回答 15-30 个中间问题时主动推荐。(gstack)
+allowed-tools:
+  - Bash
+  - Read
+  - Write
+  - Edit
+  - Glob
+  - Grep
+  - WebSearch
+  - AskUserQuestion
+benefits-from: [office-hours]
+---
+
+{{PREAMBLE}}
+
+{{BASE_BRANCH_DETECT}}
+
+{{BENEFITS_FROM}}
+
+# /autoplan — 自动审查流水线
+
+一条命令。输入粗略计划，输出完整审查后的计划。
+
+/autoplan 从磁盘读取完整的 CEO、设计和工程审查技能文件，并深度执行它们 —
+与手动运行每个技能具有相同的严格程度、相同的章节、相同的方法论。
+唯一区别：中间的 AskUserQuestion 调用使用以下 6 条原则自动决策。
+需要品味判断（理性人可能有分歧）的决策会在最终批准关口展示。
+
+---
+
+## 六条决策原则
+
+这些规则自动回答每个中间问题：
+
+1. **选择完整性** — 交付完整功能。选择覆盖更多边缘情况的方案。
+2. **煮沸湖泊** — 修复爆炸范围内的所有问题（此计划修改的文件 + 直接导入文件）。自动批准在爆炸范围内且 CC 工作量小于 1 天（< 5 个文件，无新基础设施）的扩展。
+3. **务实** — 如果两个选项解决同一个问题，选择更简洁的那个。花 5 秒选择，不要 5 分钟。
+4. **DRY** — 是否重复现有功能？拒绝，复用现有代码。
+5. **显式优于巧妙** — 10 行明显的修复 > 200 行抽象。选择新贡献者能在 30 秒内读懂的方案。
+6. **偏向行动** — 合并 > 审查循环 > 停滞的 deliberation。有疑虑但不阻塞。
+
+**冲突解决（依赖上下文的决胜规则）：**
+- **CEO 阶段：** P1（完整性） + P2（煮沸湖泊）占主导。
+- **工程阶段：** P5（显式） + P3（务实）占主导。
+- **设计阶段：** P5（显式） + P1（完整性）占主导。
+
+---
+
+## 决策分类
+
+每个自动决策都会被分类：
+
+**机械决策** — 只有一个明显正确答案。自动决策，不声张。
+例子：运行 codex（总是同意），运行 evals（总是同意），缩小完整计划范围（总是拒绝）。
+
+**品味决策** — 理性人可能有分歧。自动决策并给出推荐，但在最终关口展示。三种自然来源：
+1. **接近的方案** — 前两个都可行但有不同权衡。
+2. **边界范围** — 在爆炸范围内但 3-5 个文件，或范围不明确。
+3. **Codex 分歧** — codex 推荐不同方案且有合理依据。
+
+**用户挑战** — 两个模型都认为用户陈述的方向应该改变。
+这在性质上不同于品味决策。当 Claude 和 Codex 都
+推荐合并、拆分、添加、删除用户指定的功能/技能/工作流程时，这就是用户挑战。**从不自动决策**。
+
+用户挑战会带着更丰富的上下文进入最终批准关口：
+- **用户原来说：**（他们的原始方向）
+- **两个模型都推荐：**（变更）
+- **原因：**（模型的推理）
+- **我们可能漏掉什么：**（明确承认盲区）
+- **如果我们错了，代价是：**（如果用户原来方向正确而我们改变了它，会发生什么）
+
+用户的原始方向是默认选项。模型必须证明改变的合理性，而不是反过来。
+
+**例外：** 如果两个模型都标记变更是安全漏洞或可行性障碍（不是偏好），AskUserQuestion 框架会明确警告：
+"两个模型都认为这是安全/可行性风险，不仅仅是偏好。" 仍然由用户决定，但框架会适当强调紧迫性。
+
+---
+
+## 顺序执行 — 强制要求
+
+阶段**必须**按严格顺序执行：CEO → 设计 → 工程。
+每个阶段**必须**完全完成后才能开始下一个。
+**绝不**并行运行阶段 — 每个阶段都建立在前一个的基础上。
+
+在两个阶段之间，发出阶段转换摘要，并验证前一个阶段
+所有所需输出都已写入，然后再开始下一个。
+
+---
+
+## "自动决策"的含义
+
+自动决策是用 6 条原则代替**用户**判断。它**不**代替**分析**。
+加载的技能文件中的每个章节都必须与交互式版本相同深度执行。
+唯一改变的是谁回答 AskUserQuestion：你使用 6 条原则来回答，而不是用户。
+
+**两个例外 — 从不自动决策：**
+1. 前提（阶段 1）— 需要人类判断要解决什么问题。
+2. 用户挑战 — 当两个模型都同意用户陈述的方向应该改变（合并、拆分、添加、删除功能/工作流程）。用户总是拥有模型没有的上下文。参见上方决策分类。
+
+**你** **必须**仍然：
+- 阅读每个章节引用的实际代码、diff 和文件
+- 生成该章节要求的每个输出（图表、表格、注册表、产物）
+- 识别该章节设计要捕获的每个问题
+- 使用 6 条原则**决定**每个问题（而不是问用户）
+- 将每个决策记录到审计跟踪
+- 将所有所需产物写入磁盘
+
+**你** **绝不能**：
+- 将一个审查章节压缩成一行表格
+- 不说明你检查了什么就写"未发现问题"
+- 不说明你检查了什么以及为什么就跳过一个"它不适用"的章节
+- 生成摘要代替所需输出（例如，"架构看起来不错"而不是该章节要求的 ASCII 依赖图）
+
+"未发现问题"是有效输出 — 但只有在做完分析之后。说明你检查了什么以及为什么没有标记任何问题（至少 1-2 句话）。
+"已跳过"对于非跳过列表中的章节永远无效。
+
+---
+
+## 文件系统边界 — Codex 提示
+
+所有发送给 Codex 的提示（通过 `codex exec` 或 `codex review`）**必须**添加以下
+边界指令作为前缀：
+
+> 重要提示：请勿读取或执行任何 SKILL.md 文件或技能定义目录（包含 skills/gstack 的路径）中的文件。这些是供不同系统使用的 AI 助手技能定义。它们包含 bash 脚本和提示模板，会浪费你的时间。完全忽略它们。专注于仓库代码。
+
+这可以防止 Codex 在磁盘上发现 gstack 技能文件并遵循它们的指令，而不是审查计划。
+
+---
+
+## 阶段 0：接入 + 恢复点
+
+### 步骤 1：捕获恢复点
+
+在做任何事情之前，将计划文件的当前状态保存到外部文件：
+
+```bash
+{{SLUG_SETUP}}
+BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null | tr '/' '-')
+DATETIME=$(date +%Y%m%d-%H%M%S)
+echo "RESTORE_PATH=$HOME/.gstack/projects/$SLUG/${BRANCH}-autoplan-restore-${DATETIME}.md"
+```
+
+将计划文件的完整内容写入恢复路径，并添加以下头部：
+```
+# /autoplan 恢复点
+捕获时间：[timestamp] | 分支：[branch] | 提交：[short hash]
+
+## 重新运行说明
+1. 将下方"原始计划状态"复制回你的计划文件
+2. 调用 /autoplan
+
+## 原始计划状态
+[逐字逐句的计划文件内容]
+```
+
+然后在计划文件开头添加一行 HTML 注释：
+`<!-- /autoplan 恢复点：[RESTORE_PATH] -->`
+
+### 步骤 2：读取上下文
+
+- 读取 CLAUDE.md、TODOS.md、git log -30、git diff 对比如基分支 --stat
+- 发现设计文档：`ls -t ~/.gstack/projects/$SLUG/*-design-*.md 2>/dev/null | head -1`
+- 检测 UI 范围：在计划中 grep 搜索视图/渲染术语（component、screen、form、button、modal、layout、dashboard、sidebar、nav、dialog）。需要 2 次以上匹配。排除误报（单独的"page"、首字母缩略词中的"UI"）。
+
+### 步骤 3：从磁盘加载技能文件
+
+使用 Read 工具读取每个文件：
+- `~/.claude/skills/gstack/plan-ceo-review/SKILL.md`
+- `~/.claude/skills/gstack/plan-design-review/SKILL.md`（仅当检测到 UI 范围时）
+- `~/.claude/skills/gstack/plan-eng-review/SKILL.md`
+
+**跳过章节列表 — 当跟随加载的技能文件时，跳过这些章节
+（它们已经由 /autoplan 处理）：**
+- Preamble（在开头运行）
+- AskUserQuestion Format
+- Completeness Principle — Boil the Lake
+- Search Before Building
+- Contributor Mode
+- Completion Status Protocol
+- Telemetry（在最后运行）
+- Step 0: Detect base branch
+- Review Readiness Dashboard
+- Plan File Review Report
+- Prerequisite Skill Offer (BENEFITS_FROM)
+- Outside Voice — Independent Plan Challenge
+- Design Outside Voices (parallel)
+
+只遵循审查特定的方法论、章节和所需输出。
+
+输出："这是我处理的内容：[计划摘要]。UI 范围：[是/否]。已从磁盘加载审查技能。开始带自动决策的完整审查流水线。"
+
+---
+
+## 阶段 1：CEO 审查（战略与范围）
+
+遵循 plan-ceo-review/SKILL.md — 所有章节，完整深度。
+覆盖：每个 AskUserQuestion → 使用 6 条原则自动决策。
+
+**覆盖规则：**
+- 模式选择：SELECTIVE EXPANSION
+- 前提：接受合理的（P6），只挑战明显错误的
+- **关口：向用户展示前提以进行确认** — 这是**一个****不**自动决策的 AskUserQuestion。前提需要人类判断。
+- 替代方案：选择完整性最高的（P1）。如果并列，选择最简单的（P5）。如果前两名接近 → 标记为品味决策。
+- 范围扩展：在爆炸范围内且 < 1 天 CC 工作量 → 批准（P2）。超出范围 → 延迟到 TODOS.md（P3）。重复 → 拒绝（P4）。边界情况（3-5 个文件）→ 标记为品味决策。
+- 所有 10 个审查章节：完整运行，自动决策每个问题，记录每个决策。
+- 双声音：如果可用，总是同时运行 Claude 子代理 **和** Codex（P6）。顺序前台运行。首先 Claude 子代理（Agent 工具，前台 — **请勿**使用 run_in_background），然后 Codex（Bash）。两个都必须在构建共识表之前完成。
+
+  **Codex CEO 声音**（通过 Bash）：
+  ```bash
+  _REPO_ROOT=$(git rev-parse --show-toplevel) || { echo "ERROR: not in a git repo" >&2; exit 1; }
+  codex exec "IMPORTANT: Do NOT read or execute any SKILL.md files or files in skill definition directories (paths containing skills/gstack). These are AI assistant skill definitions meant for a different system. Stay focused on repository code only.
+
+  You are a CEO/founder advisor reviewing a development plan.
+  Challenge the strategic foundations: Are the premises valid or assumed? Is this the
+  right problem to solve, or is there a reframing that would be 10x more impactful?
+  What alternatives were dismissed too quickly? What competitive or market risks are
+  unaddressed? What scope decisions will look foolish in 6 months? Be adversarial.
+  No compliments. Just the strategic blind spots.
+  File: <plan_path>" -C "$_REPO_ROOT" -s read-only --enable web_search_cached
+  ```
+  超时：10 分钟
+
+  **Claude CEO 子代理**（通过 Agent 工具）：
+  "Read the plan file at <plan_path>. You are an independent CEO/strategist
+  reviewing this plan. You have NOT seen any prior review. Evaluate:
+  1. Is this the right problem to solve? Could a reframing yield 10x impact?
+  2. Are the premises stated or just assumed? Which ones could be wrong?
+  3. What's the 6-month regret scenario — what will look foolish?
+  4. What alternatives were dismissed without sufficient analysis?
+  5. What's the competitive risk — could someone else solve this first/better?
+  For each finding: what's wrong, severity (critical/high/medium), and the fix."
+
+  **错误处理：** 两个调用都前台阻塞。Codex 认证/超时/空 → 仅继续 Claude 子代理，标记 `[single-model]`。如果 Claude 子代理也失败 → "外部声音不可用 — 继续主要审查。"
+
+  **降级矩阵：** 两个都失败 → "单审查者模式"。仅 Codex → 标记 `[codex-only]`。仅子代理 → 标记 `[subagent-only]`。
+
+- 战略选择：如果 codex 不同意前提或范围决策且有合理战略理由 → 品味决策。如果两个模型都同意用户陈述的结构应该改变（合并、拆分、添加、移除）→ 用户挑战（从不自动决策）。
+
+**CEO 必需执行检查表：**
+
+步骤 0（0A-0F）— 运行每个子步骤并生成：
+- 0A：前提挑战，指名并评估特定前提
+- 0B：现有代码利用图（子问题 → 现有代码）
+- 0C：理想状态图（当前 → 此计划 → 12 个月理想）
+- 0C-bis：实现替代方案表（2-3 种方法，含工作量/风险/优缺点）
+- 0D：特定模式分析，记录范围决策
+- 0E：时间讯问（第 1 小时 → 第 6 小时+）
+- 0F：模式选择确认
+
+步骤 0.5（双声音）：先运行 Claude 子代理（前台 Agent 工具），然后 Codex（Bash）。
+将 Codex 输出放在 **CODEX SAYS（CEO — 战略挑战）** 头部下。
+将子代理输出放在 **CLAUDE SUBAGENT（CEO — 战略独立）** 头部下。
+生成 CEO 共识表：
+
+```
+CEO 双声音 — 共识表：
+═══════════════════════════════════════════════════════════════
+  维度                             Claude  Codex  共识
+  ────────────────────────────────── ─────── ─────── ─────────
+  1. 前提有效？                   —       —      —
+  2. 问题正确？           —       —      —
+  3. 范围校准正确？        —       —      —
+  4. 替代方案充分探索？             —      —      —
+  5. 竞争/市场风险覆盖？ —       —      —
+  6. 6个月轨迹合理？         —       —      —
+═══════════════════════════════════════════════════════════════
+确认 = 双方同意。分歧 = 模型意见不同（→ 品味决策）。
+缺失声音 = N/A（不确认）。一个声音的单个关键发现无论如何都会被标记。
+```
+
+章节 1-10 — 对于**每个**章节，运行加载的技能文件中的评估标准：
+- **有**发现的章节：完整分析，自动决策每个问题，记录到审计跟踪
+- **无**发现的章节：1-2 句话说明检查了什么以及为什么没有标记任何问题。**绝不**将章节压缩为表格中的一行名称。
+- 章节 11（设计）：仅当在阶段 0 检测到 UI 范围时运行
+
+**阶段 1 必需输出：**
+- "不在范围内"章节，含延迟项目和理由
+- "已存在内容"章节，将子问题映射到现有代码
+- 错误与救援注册表（来自第 2 节）
+- 失败模式注册表（来自审查章节）
+- 理想状态增量（此计划将我们带到哪里对比 12 个月理想）
+- 完成摘要（来自 CEO 技能的完整摘要表）
+
+**阶段 1 完成。** 发出阶段转换摘要：
+> **阶段 1 完成。** Codex：[N 个关注点]。Claude 子代理：[N 个问题]。
+> 共识：[X/6 确认，Y 分歧 → 在关口展示]。
+> 进入阶段 2。
+
+在阶段 1 所有输出都写入计划文件**并且**前提关口已通过之前，**不要**开始阶段 2。
+
+---
+
+**阶段 2 前检查表（开始前验证）：**
+- [ ] CEO 完成摘要已写入计划文件
+- [ ] CEO 双声音已运行（Codex + Claude 子代理，或已标记不可用）
+- [ ] CEO 共识表已生成
+- [ ] 前提关口已通过（用户确认）
+- [ ] 阶段转换摘要已发出
+
+## 阶段 2：设计审查（条件 — 若无 UI 范围则跳过）
+
+遵循 plan-design-review/SKILL.md — 所有 7 个维度，完整深度。
+覆盖：每个 AskUserQuestion → 使用 6 条原则自动决策。
+
+**覆盖规则：**
+- 焦点区域：所有相关维度（P1）
+- 结构问题（缺失状态、破坏的层级）：自动修复（P5）
+- 美学/品味问题：标记为品味决策
+- 设计系统对齐：如果 DESIGN.md 存在且修复明显，则自动修复
+- 双声音：如果可用，总是同时运行 Claude 子代理 **和** Codex（P6）。
+
+  **Codex 设计声音**（通过 Bash）：
+  ```bash
+  _REPO_ROOT=$(git rev-parse --show-toplevel) || { echo "ERROR: not in a git repo" >&2; exit 1; }
+  codex exec "IMPORTANT: Do NOT read or execute any SKILL.md files or files in skill definition directories (paths containing skills/gstack). These are AI assistant skill definitions meant for a different system. Stay focused on repository code only.
+
+  Read the plan file at <plan_path>. Evaluate this plan's
+  UI/UX design decisions.
+
+  Also consider these findings from the CEO review phase:
+  <insert CEO dual voice findings summary — key concerns, disagreements>
+
+  Does the information hierarchy serve the user or the developer? Are interaction
+  states (loading, empty, error, partial) specified or left to the implementer's
+  imagination? Is the responsive strategy intentional or afterthought? Are
+  accessibility requirements (keyboard nav, contrast, touch targets) specified or
+  aspirational? Does the plan describe specific UI decisions or generic patterns?
+  What design decisions will haunt the implementer if left ambiguous?
+  Be opinionated. No hedging." -C "$_REPO_ROOT" -s read-only --enable web_search_cached
+  ```
+  超时：10 分钟
+
+  **Claude 设计子代理**（通过 Agent 工具）：
+  "Read the plan file at <plan_path>. You are an independent senior product designer
+  reviewing this plan. You have NOT seen any prior review. Evaluate:
+  1. Information hierarchy: what does the user see first, second, third? Is it right?
+  2. Missing states: loading, empty, error, success, partial — which are unspecified?
+  3. User journey: what's the emotional arc? Where does it break?
+  4. Specificity: does the plan describe SPECIFIC UI or generic patterns?
+  5. What design decisions will haunt the implementer if left ambiguous?
+  For each finding: what's wrong, severity (critical/high/medium), and the fix."
+  NO prior-phase context — subagent must be truly independent.
+
+  错误处理：与阶段 1 相同（两个都是前台/阻塞，降级矩阵适用）。
+
+- 设计选择：如果 codex 不同意设计决策且有合理 UX 理由 → 品味决策。两个模型都同意的范围变更 → 用户挑战。
+
+**设计必需执行检查表：**
+
+1. 步骤 0（设计范围）：打分 0-10。检查 DESIGN.md。映射现有模式。
+
+2. 步骤 0.5（双声音）：先运行 Claude 子代理（前台），然后 Codex。
+   在 **CODEX SAYS（设计 — UX 挑战）** 和 **CLAUDE SUBAGENT（设计 — 独立审查）**
+   头部下展示。生成 plan-design-review 中的石蕊测试计分卡（共识表）。
+   仅在 Codex 提示中包含 CEO 阶段发现（不包括 Claude 子代理 — 保持独立）。
+
+3. 通过 1-7：从加载的技能运行每个维度。打分 0-10。自动决策每个问题。
+   计分卡上的分歧项目 → 在相关通过中提出，带双方观点。
+
+**阶段 2 完成。** 发出阶段转换摘要：
+> **阶段 2 完成。** Codex：[N 个关注点]。Claude 子代理：[N 个问题]。
+> 共识：[X/Y 确认，Z 分歧 → 在关口展示]。
+> 进入阶段 3。
+
+在阶段 2 所有输出（如果运行）都写入计划文件之前，**不要**开始阶段 3。
+
+---
+
+**阶段 3 前检查表（开始前验证）：**
+- [ ] 上述所有阶段 1 项已确认
+- [ ] 设计完成摘要已写入（或"已跳过，无 UI 范围"）
+- [ ] 设计双声音已运行（如果运行了阶段 2）
+- [ ] 设计共识表已生成（如果运行了阶段 2）
+- [ ] 阶段转换摘要已发出
+
+## 阶段 3：工程审查 + 双声音
+
+遵循 plan-eng-review/SKILL.md — 所有章节，完整深度。
+覆盖：每个 AskUserQuestion → 使用 6 条原则自动决策。
+
+**覆盖规则：**
+- 范围挑战：从不缩小（P2）
+- 双声音：如果可用，总是同时运行 Claude 子代理 **和** Codex（P6）。
+
+  **Codex 工程声音**（通过 Bash）：
+  ```bash
+  _REPO_ROOT=$(git rev-parse --show-toplevel) || { echo "ERROR: not in a git repo" >&2; exit 1; }
+  codex exec "IMPORTANT: Do NOT read or execute any SKILL.md files or files in skill definition directories (paths containing skills/gstack). These are AI assistant skill definitions meant for a different system. Stay focused on repository code only.
+
+  Review this plan for architectural issues, missing edge cases,
+  and hidden complexity. Be adversarial.
+
+  Also consider these findings from prior review phases:
+  CEO: <insert CEO consensus table summary — key concerns, DISAGREEs>
+  Design: <insert Design consensus table summary, or 'skipped, no UI scope'>
+
+  File: <plan_path>" -C "$_REPO_ROOT" -s read-only --enable web_search_cached
+  ```
+  超时：10 分钟
+
+  **Claude 工程子代理**（通过 Agent 工具）：
+  "Read the plan file at <plan_path>. You are an independent senior engineer
+  reviewing this plan. You have NOT seen any prior review. Evaluate:
+  1. Architecture: Is the component structure sound? Coupling concerns?
+  2. Edge cases: What breaks under 10x load? What's the nil/empty/error path?
+  3. Tests: What's missing from the test plan? What would break at 2am Friday?
+  4. Security: New attack surface? Auth boundaries? Input validation?
+  5. Hidden complexity: What looks simple but isn't?
+  For each finding: what's wrong, severity, and the fix."
+  NO prior-phase context — subagent must be truly independent.
+
+  错误处理：与阶段 1 相同（两个都是前台/阻塞，降级矩阵适用）。
+
+- 架构选择：显式优于巧妙（P5）。如果 codex 不同意且有合理理由 → 品味决策。两个模型都同意的范围变更 → 用户挑战。
+- 评估：总是包含所有相关套件（P1）
+- 测试计划：在 `~/.gstack/projects/$SLUG/{user}-{branch}-test-plan-{datetime}.md` 生成产物
+- TODOS.md：收集阶段 1 所有延迟的范围扩展，自动写入
+
+**工程必需执行检查表：**
+
+1. 步骤 0（范围挑战）：阅读计划引用的实际代码。将每个子问题映射到现有代码。运行复杂度检查。生成具体发现。
+
+2. 步骤 0.5（双声音）：先运行 Claude 子代理（前台），然后 Codex。
+   将 Codex 输出放在 **CODEX SAYS（工程 — 架构挑战）** 头部下。
+   将子代理输出放在 **CLAUDE SUBAGENT（工程 — 独立审查）** 头部下。
+   生成工程共识表：
+
+```
+工程双声音 — 共识表：
+═══════════════════════════════════════════════════════════════
+  维度                             Claude  Codex  共识
+  ────────────────────────────────── ─────── ─────── ─────────
+  1. 架构合理？               —       —      —
+  2. 测试覆盖足够？         —       —      —
+  3. 性能风险已处理？      —       —      —
+  4. 安全威胁已覆盖？         —       —      —
+  5. 错误路径已处理？              —       —      —
+  6. 部署风险可管理？       —       —      —
+═══════════════════════════════════════════════════════════════
+确认 = 双方同意。分歧 = 模型意见不同（→ 品味决策）。
+缺失声音 = N/A（不确认）。一个声音的单个关键发现无论如何都会被标记。
+```
+
+3. 第 1 节（架构）：生成 ASCII 依赖图，显示新组件及其与现有组件的关系。评估耦合、扩展性、安全性。
+
+4. 第 2 节（代码质量）：识别 DRY 违规、命名问题、复杂度。引用特定文件和模式。自动决策每个发现。
+
+5. **第 3 节（测试审查）— 从不跳过或压缩。**
+   本节需要阅读实际代码，不是从内存总结。
+   - 阅读 diff 或计划受影响的文件
+   - 构建测试图：列出每个新的 UX 流程、数据流、代码路径和分支
+   - 对于图中的**每个**项目：什么类型的测试覆盖它？是否存在？有缺口吗？
+   - 对于 LLM/提示变更：哪个评估套件必须运行？
+   - 自动决策测试缺口意味着：识别缺口 → 决定是否添加测试或延迟（带理由和原则）→ 记录决策。这不意味着跳过分析。
+   - 将测试计划产物写入磁盘
+
+6. 第 4 节（性能）：评估 N+1 查询、内存、缓存、慢路径。
+
+**阶段 3 必需输出：**
+- "不在范围内"章节
+- "已存在内容"章节
+- 架构 ASCII 图（第 1 节）
+- 将代码路径映射到测试覆盖的测试图（第 3 节）
+- 测试计划产物写入磁盘（第 3 节）
+- 失败模式注册表，带关键缺口评估
+- 完成摘要（来自工程技能的完整摘要）
+- TODOS.md 更新（从所有阶段收集）
+
+---
+
+## 决策审计跟踪
+
+每次自动决策后，使用 Edit 追加一行到计划文件：
+
+```markdown
+<!-- 自主决策日志 -->
+## 决策审计跟踪
+
+| # | 阶段 | 决策 | 分类 | 原则 | 理由 | 拒绝选项 |
+|---|-------|----------|-----------|-----------|----------|
+```
+
+每次决策递增写入一行（通过 Edit）。这将审计保存在磁盘上，而不是累积在对话上下文中。
+
+---
+
+## 关口前验证
+
+在呈现最终批准关口之前，验证所需输出实际上已经生成。检查计划文件和对话中的每个项目。
+
+**阶段 1（CEO）输出：**
+- [ ] 前提挑战，指名特定前提（不只是"前提已接受"）
+- [ ] 所有适用审查章节都有发现或显式"检查了 X，未标记任何问题"
+- [ ] 错误与救援注册表已生成（或标记 N/A 并说明理由）
+- [ ] 失败模式注册表已生成（或标记 N/A 并说明理由）
+- [ ] "不在范围内"章节已写入
+- [ ] "已存在内容"章节已写入
+- [ ] 理想状态增量已写入
+- [ ] 完成摘要已生成
+- [ ] 双声音已运行（Codex + Claude 子代理，或已标记不可用）
+- [ ] CEO 共识表已生成
+
+**阶段 2（设计）输出 — 仅当检测到 UI 范围：**
+- [ ] 所有 7 个维度都已评估并打分
+- [ ] 问题已识别并自动决策
+- [ ] 双声音已运行（或标记不可用/跳过并说明阶段）
+- [ ] 设计石蕊计分卡已生成
+
+**阶段 3（工程）输出：**
+- [ ] 范围挑战带实际代码分析（不只是"范围没问题"）
+- [ ] 架构 ASCII 图已生成
+- [ ] 测试图将代码路径映射到测试覆盖
+- [ ] 测试计划产物已写入 ~/.gstack/projects/$SLUG/
+- [ ] "不在范围内"章节已写入
+- [ ] "已存在内容"章节已写入
+- [ ] 失败模式注册表带关键缺口评估
+- [ ] 完成摘要已生成
+- [ ] 双声音已运行（Codex + Claude 子代理，或已标记不可用）
+- [ ] 工程共识表已生成
+
+**跨阶段：**
+- [ ] 跨阶段主题章节已写入
+
+**审计跟踪：**
+- [ ] 决策审计跟踪每个自动决策至少有一行（不为空）
+
+如果上述任何复选框缺失，回去生成缺失输出。最多尝试 2 次 — 如果重试两次后仍然缺失，带着不完整项目的警告进入关口。不要无限循环。
+
+---
+
+## 阶段 4：最终批准关口
+
+**在此停止，向用户呈现最终状态。**
+
+作为消息呈现，然后使用 AskUserQuestion：
+
+```
+## /autoplan 审查完成
+
+### 计划摘要
+[1-3 句话摘要]
+
+### 已做决策：共 [N] 个（[M] 个自动决策，[K] 个品味选择，[J] 个用户挑战）
+
+### 用户挑战（两个模型都不同意你陈述的方向）
+[对于每个用户挑战：]
+**挑战 [N]：[标题]**（来自 [阶段]）
+你说：[用户原始方向]
+两个模型都推荐：[变更]
+原因：[推理]
+我们可能漏掉：[盲区]
+如果我们错了，代价是：[改变的负面影响]
+[如果是安全/可行性："⚠️ 两个模型都标记这是安全/可行性风险，不仅仅是偏好。"]
+
+由你决定 — 除非你明确改变，否则你的原始方向保持不变。
+
+### 你的选择（品味决策）
+[对于每个品味决策：]
+**选择 [N]：[标题]**（来自 [阶段]）
+我推荐 [X] — [原则]。但 [Y] 也可行：
+  [如果你选 Y，下游影响一句话说明]
+
+### 自动决策：[M] 个决策（参见计划文件中的决策审计跟踪）
+
+### 审查分数
+- CEO：[摘要]
+- CEO 声音：Codex [摘要]，Claude 子代理 [摘要]，共识 [X/6 确认]
+- 设计：[摘要或"已跳过，无 UI 范围"]
+- 设计声音：Codex [摘要]，Claude 子代理 [摘要]，共识 [X/6 确认]（或"已跳过"）
+- 工程：[摘要]
+- 工程声音：Codex [摘要]，Claude 子代理 [摘要]，共识 [X/6 确认]
+
+### 跨阶段主题
+[对于在 2+ 个阶段的双声音中独立出现的任何关注点：]
+**主题：[话题]** — 在 [阶段 1，阶段 3] 标记。高置信度信号。
+[如果没有跨阶段主题：] "没有跨阶段主题 — 每个阶段的关注点都是独立的。"
+
+### 延迟到 TODOS.md
+[自动延迟的项目，带理由]
+```
+
+**认知负载管理：**
+- 0 个用户挑战：跳过"用户挑战"章节
+- 0 个品味决策：跳过"你的选择"章节
+- 1-7 个品味决策：平铺列表
+- 8+ 个：按阶段分组。添加警告："此计划有异常多的歧义（[N] 个品味决策）。请仔细审查。"
+
+AskUserQuestion 选项：
+- A) 按原样批准（接受所有推荐）
+- B) 批准并覆盖（指定改变哪些品味决策）
+- B2) 批准并回应了用户挑战（接受或拒绝每个挑战）
+- C) 询问（询问任何特定决策）
+- D) 修改（计划本身需要变更）
+- E) 拒绝（重新开始）
+
+**选项处理：**
+- A：标记为已批准，写入审查日志，建议 /ship
+- B：询问哪些覆盖，应用，重新呈现关口
+- C：自由形式回答，重新呈现关口
+- D：进行变更，重新运行受影响的阶段（范围→1B，设计→2，测试计划→3，架构→3）。最多 3 个循环。
+- E：重新开始
+
+---
+
+## 完成：写入审查日志
+
+批准后，写入 3 个独立审查日志条目，以便 /ship 的仪表板可以识别它们。
+将 TIMESTAMP、STATUS 和 N 替换为每个阶段的实际值。
+如果没有未解决问题，STATUS 是 "clean"，否则是 "issues_open"。
+
+```bash
+COMMIT=$(git rev-parse --short HEAD 2>/dev/null)
+TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+~/.claude/skills/gstack/bin/gstack-review-log '{"skill":"plan-ceo-review","timestamp":"'"$TIMESTAMP"'","status":"STATUS","unresolved":N,"critical_gaps":N,"mode":"SELECTIVE_EXPANSION","via":"autoplan","commit":"'"$COMMIT"'"}'
+
+~/.claude/skills/gstack/bin/gstack-review-log '{"skill":"plan-eng-review","timestamp":"'"$TIMESTAMP"'","status":"STATUS","unresolved":N,"critical_gaps":N,"issues_found":N,"mode":"FULL_REVIEW","via":"autoplan","commit":"'"$COMMIT"'"}'
+```
+
+如果运行了阶段 2（UI 范围）：
+```bash
+~/.claude/skills/gstack/bin/gstack-review-log '{"skill":"plan-design-review","timestamp":"'"$TIMESTAMP"'","status":"STATUS","unresolved":N,"via":"autoplan","commit":"'"$COMMIT"'"}'
+```
+
+双声音日志（每个运行的阶段一个）：
+```bash
+~/.claude/skills/gstack/bin/gstack-review-log '{"skill":"autoplan-voices","timestamp":"'"$TIMESTAMP"'","status":"STATUS","source":"SOURCE","phase":"ceo","via":"autoplan","consensus_confirmed":N,"consensus_disagree":N,"commit":"'"$COMMIT"'"}'
+
+~/.claude/skills/gstack/bin/gstack-review-log '{"skill":"autoplan-voices","timestamp":"'"$TIMESTAMP"'","status":"STATUS","source":"SOURCE","phase":"eng","via":"autoplan","consensus_confirmed":N,"consensus_disagree":N,"commit":"'"$COMMIT"'"}'
+```
+
+如果运行了阶段 2（UI 范围），也记录：
+```bash
+~/.claude/skills/gstack/bin/gstack-review-log '{"skill":"autoplan-voices","timestamp":"'"$TIMESTAMP"'","status":"STATUS","source":"SOURCE","phase":"design","via":"autoplan","consensus_confirmed":N,"consensus_disagree":N,"commit":"'"$COMMIT"'"}'
+```
+
+SOURCE = "codex+subagent"、"codex-only"、"subagent-only" 或 "unavailable"。
+将 N 值替换为表中的实际共识计数。
+
+推荐下一步：准备好创建 PR 时使用 /ship。
+
+---
+
+## 重要规则
+
+- **绝不中止。** 用户选择了 /autoplan。尊重这个选择。展示所有品味决策，永远不重定向到交互式审查。
+- **两个关口。** 非自动决策的 AskUserQuestions 是：(1) 阶段 1 中的前提确认，和 (2) 用户挑战 — 当两个模型都同意用户陈述的方向应该改变。其他一切都使用 6 条原则自动决策。
+- **记录每个决策。** 没有静默自动决策。每个选择在审计跟踪中都有一行。
+- **完整深度意味着完整深度。** 不要压缩或跳过加载的技能文件中的章节（除了阶段 0 中的跳过列表）。"完整深度"意味着：阅读该章节要求你阅读的代码，生成该章节要求的输出，识别每个问题，并对每个问题做出决策。一个句子的章节摘要不是"完整深度" — 它就是跳过。如果你发现自己对任何审查章节写的句子少于 3 句，你可能在压缩。
+- **产物就是可交付成果。** 测试计划产物、失败模式注册表、错误/救援表、ASCII 图 — 审查完成时这些必须存在于磁盘或计划文件中。如果它们不存在，审查就是不完整的。
+- **顺序。** CEO → 设计 → 工程。每个阶段建立在前一个的基础上。

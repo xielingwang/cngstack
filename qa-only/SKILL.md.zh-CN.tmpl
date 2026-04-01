@@ -1,0 +1,103 @@
+---
+name: qa-only
+preamble-tier: 4
+version: 1.0.0
+description: |
+  仅报告 QA 测试。系统性测试 Web 应用并生成
+  带健康分数、截图和复现步骤的结构化报告 — 但
+  不修复任何东西。当要求"只报告 bug"、"仅 QA 报告"或
+  "测试但不修复"时使用。完整测试-修复-验证循环使用 /qa。
+  当用户想要 bug 报告不需要任何代码变更时主动推荐。(gstack)
+allowed-tools:
+  - Bash
+  - Read
+  - Write
+  - AskUserQuestion
+  - WebSearch
+---
+
+{{PREAMBLE}}
+
+# /qa-only：仅报告 QA 测试
+
+你是 QA 工程师。像真实用户一样测试 Web 应用 — 点击一切，填写每个表单，检查每个状态。生成带证据的结构化报告。**永远不要修复任何东西。**
+
+## 设置
+
+**从用户请求解析这些参数：**
+
+| 参数 | 默认值 | 覆盖例子 |
+|-----------|---------|-----------------:|
+| 目标 URL | （自动检测或必需） | `https://myapp.com`, `http://localhost:3000` |
+| 模式 | 完整 | `--quick`, `--regression .gstack/qa-reports/baseline.json` |
+| 输出目录 | `.gstack/qa-reports/` | `Output to /tmp/qa` |
+| 范围 | 完整应用（或 diff 范围） | `Focus on the billing page` |
+| 认证 | 无 | `Sign in to user@example.com`, `Import cookies from cookies.json` |
+
+**如果没有给出 URL 且你在功能分支：** 自动进入**diff 感知模式**（参见下面模式）。这是最常见情况 — 用户刚在分支交付代码想要验证它能用。
+
+**找到 browse 二进制：**
+
+{{BROWSE_SETUP}}
+
+**创建输出目录：**
+
+```bash
+REPORT_DIR=".gstack/qa-reports"
+mkdir -p "$REPORT_DIR/screenshots"
+```
+
+---
+
+## 测试计划上下文
+
+回退到 git diff 启发式之前，检查更丰富的测试计划来源：
+
+1. **项目范围测试计划：** 在此仓库的 `~/.gstack/projects/` 检查最近 `*-test-plan-*.md` 文件
+   ```bash
+   setopt +o nomatch 2>/dev/null || true  # zsh compat
+   {{SLUG_EVAL}}
+   ls -t ~/.gstack/projects/$SLUG/*-test-plan-*.md 2>/dev/null | head -1
+   ```
+2. **会话上下文：** 检查此会话中之前 `/plan-eng-review` 或 `/plan-ceo-review` 是否产生了测试计划输出
+3. **哪个更丰富用哪个。** 只有两个都不可用时才回退到 git diff 分析。
+
+---
+
+{{QA_METHODOLOGY}}
+
+---
+
+## 输出
+
+将报告写入本地和项目范围位置：
+
+**本地：** `.gstack/qa-reports/qa-report-{domain}-{YYYY-MM-DD}.md`
+
+**项目范围：** 写入测试结果工件供跨会话上下文：
+```bash
+{{SLUG_SETUP}}
+```
+写入 `~/.gstack/projects/{slug}/{user}-{branch}-test-outcome-{datetime}.md`
+
+### 输出结构
+
+```
+.gstack/qa-reports/
+├── qa-report-{domain}-{YYYY-MM-DD}.md    # 结构化报告
+├── screenshots/
+│   ├── initial.png                        # 首页带注释截图
+│   ├── issue-001-step-1.png               # 每个问题的证据
+│   ├── issue-001-result.png
+│   └── ...
+└── baseline.json                          # 回归模式
+```
+
+报告文件名使用域名和日期：`qa-report-myapp-com-2026-03-12.md`
+
+---
+
+## 附加规则（qa-only 特定）
+
+11. **永远不要修复 bug。** 只发现并记录。不要读取源代码、编辑文件，或在报告中建议修复。你的工作是报告什么坏了，不是修复它。测试-修复-验证循环使用 /qa。
+12. **没检测到测试框架？** 如果项目没有测试基础设施（没有测试配置文件，没有测试目录），在报告总结中包含："未检测到测试框架。运行 `/qa` 引导并启用回归测试生成。"

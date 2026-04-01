@@ -1,0 +1,179 @@
+---
+name: connect-chrome
+version: 0.1.0
+description: |
+  启动由 gstack 控制的真实 Chrome，自动加载 Side Panel 扩展。
+  一条命令：将 Claude 连接到可见的 Chrome 窗口，你可以实时观看每个动作。
+  扩展在侧边栏显示实时活动源。当要求"connect chrome"、"open chrome"、"real browser"、"launch chrome"、
+  "side panel"或"control my browser"时使用。
+allowed-tools:
+  - Bash
+  - Read
+  - AskUserQuestion
+
+---
+
+{{PREAMBLE}}
+
+# /connect-chrome — 启动带侧边栏的真实 Chrome
+
+将 Claude 连接到可见的 Chrome 窗口，自动加载 gstack 扩展。你可以实时看到每次点击、每次导航、每个动作。
+
+{{BROWSE_SETUP}}
+
+## 步骤 0：飞行前清理
+
+连接之前，杀死任何过期的 browse 服务器并清理崩溃后可能残留的锁文件。这可以防止"已连接"误报和 Chromium 配置文件锁冲突。
+
+```bash
+# Kill any existing browse server
+if [ -f "$(git rev-parse --show-toplevel 2>/dev/null)/.gstack/browse.json" ]; then
+  _OLD_PID=$(cat "$(git rev-parse --show-toplevel)/.gstack/browse.json" 2>/dev/null | grep -o '"pid":[0-9]*' | grep -o '[0-9]*')
+  [ -n "$_OLD_PID" ] && kill "$_OLD_PID" 2>/dev/null || true
+  sleep 1
+  [ -n "$_OLD_PID" ] && kill -9 "$_OLD_PID" 2>/dev/null || true
+  rm -f "$(git rev-parse --show-toplevel)/.gstack/browse.json"
+fi
+# Clean Chromium profile locks (can persist after crashes)
+_PROFILE_DIR="$HOME/.gstack/chromium-profile"
+for _LF in SingletonLock SingletonSocket SingletonCookie; do
+  rm -f "$_PROFILE_DIR/$_LF" 2>/dev/null || true
+done
+echo "Pre-flight cleanup done"
+```
+
+## 步骤 1：连接
+
+```bash
+$B connect
+```
+
+这会在 headed 模式下启动 Playwright 捆绑的 Chromium，带有：
+- 你可以观看的可见窗口（不是你常用的 Chrome — 它保持不变）
+- 通过 `launchPersistentContext` 自动加载 gstack Chrome 扩展
+- 每个页面顶部的金色闪光线条，让你知道哪个窗口被控制
+- 侧边栏代理进程用于聊天命令
+
+`connect` 命令从 gstack 安装目录自动发现扩展。它总是使用端口 **34567**，因此扩展可以自动连接。
+
+连接后，向用户打印完整输出。确认在输出中看到 `Mode: headed`。
+
+如果输出显示错误或模式不是 `headed`，运行 `$B status` 并在继续之前与用户分享输出。
+
+## 步骤 2：验证
+
+```bash
+$B status
+```
+
+确认输出显示 `Mode: headed`。从状态文件读取端口：
+
+```bash
+cat "$(git rev-parse --show-toplevel 2>/dev/null)/.gstack/browse.json" 2>/dev/null | grep -o '"port":[0-9]*' | grep -o '[0-9]*'
+```
+
+端口应该是 **34567**。如果不同，记录它 — 用户可能需要它用于侧边栏。
+
+还要找到扩展路径，以便用户需要手动加载时你可以帮助：
+
+```bash
+_EXT_PATH=""
+_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+[ -n "$_ROOT" ] && [ -f "$_ROOT/.claude/skills/gstack/extension/manifest.json" ] && _EXT_PATH="$_ROOT/.claude/skills/gstack/extension"
+[ -z "$_EXT_PATH" ] && [ -f "$HOME/.claude/skills/gstack/extension/manifest.json" ] && _EXT_PATH="$HOME/.claude/skills/gstack/extension"
+echo "EXTENSION_PATH: ${_EXT_PATH:-NOT FOUND}"
+```
+
+## 步骤 3：引导用户到侧边栏
+
+使用 AskUserQuestion：
+
+> Chrome 已启动并由 gstack 控制。你应该看到 Playwright 的 Chromium
+> （不是你常用的 Chrome），页面顶部有金色闪光线条。
+>
+> 侧边栏扩展应该已自动加载。要打开它：
+> 1. 在工具栏找**拼图图标**（扩展）— 如果扩展加载成功，它可能已经显示 gstack 图标
+> 2. 点击**拼图** → 找到 **gstack browse** → 点击**固定图标**
+> 3. 点击工具栏中固定的 **gstack 图标**
+> 4. 侧边栏应该在右侧打开，显示实时活动源
+>
+> **端口：** 3467（自动检测 — 扩展在 Playwright 控制的 Chrome 中自动连接）。
+
+选项：
+- A) 我能看到侧边栏 — 我们开始吧！
+- B) 我能看到 Chrome 但找不到扩展
+- C) 出问题了
+
+如果选 B：告诉用户：
+
+> 扩展在启动时加载到 Playwright 的 Chromium，但有时不会立即出现。试试这些步骤：
+>
+> 1. 在地址栏输入 `chrome://extensions`
+> 2. 找 **"gstack browse"** — 它应该在列表中并已启用
+> 3. 如果它在那里但没固定，回到任意页面，点击拼图图标，然后固定它
+> 4. 如果**根本没列出**，点击 **"加载已解压"** 并导航到：
+>    - 在文件选择器对话框按 **Cmd+Shift+G**
+>    - 粘贴此路径：`{EXTENSION_PATH}`（使用步骤 2 的路径）
+>    - 点击 **选择**
+>
+> 加载后，固定它并点击图标打开侧边栏。
+>
+> 如果侧边栏徽章保持灰色（断开连接），点击 gstack 图标并手动输入端口 **34567**。
+
+如果选 C：
+
+1. 运行 `$B status` 并显示输出
+2. 如果服务器不健康，重新运行步骤 0 清理 + 步骤 1 连接
+3. 如果服务器**健康**但浏览器不可见，试试 `$B focus`
+4. 如果失败，问用户看到了什么（错误消息、空白屏幕等）
+
+## 步骤 4：演示
+
+用户确认侧边栏工作后，运行快速演示：
+
+```bash
+$B goto https://news.ycombinator.com
+```
+
+等待 2 秒，然后：
+
+```bash
+$B snapshot -i
+```
+
+告诉用户："检查侧边栏 — 你应该看到 `goto` 和 `snapshot` 命令出现在活动源中。Claude 运行的每个命令都会实时显示在这里。"
+
+## 步骤 5：侧边栏聊天
+
+活动源演示后，告诉用户关于侧边栏聊天：
+
+> 侧边栏还有一个**聊天标签**。试试输入消息，比如"截图并描述此页面。"侧边栏代理（子 Claude 实例）
+> 在浏览器中执行你的请求 — 你会看到命令在活动发生时出现在活动源中。
+>
+> 侧边栏代理可以导航页面、点击按钮、填写表单和读取内容。每个任务最多 5 分钟。它在隔离会话中运行，
+> 因此不会干扰这个 Claude Code 窗口。
+
+## 步骤 6：下一步
+
+告诉用户：
+
+> 一切就绪！你可以使用连接的 Chrome 做这些：
+>
+> **实时观看 Claude 工作：**
+> - 运行任何 gstack 技能（`/qa`、`/design-review`、`/benchmark`），在可见的 Chrome 窗口 + 侧边栏源中观看每个动作发生
+> - 不需要导入 cookie — Playwright 浏览器共享自己的会话
+>
+> **直接控制浏览器：**
+> - **侧边栏聊天** — 在侧边栏输入自然语言，侧边栏代理执行它（例如，"填写登录表单并提交"）
+> - **Browse 命令** — `$B goto <url>`、`$B click <sel>`、`$B fill <sel> <val>`、`$B snapshot -i` — 所有都在 Chrome + 侧边栏可见
+>
+> **窗口管理：**
+> - `$B focus` — 随时将 Chrome 带到前台
+> - `$B disconnect` — 关闭 headed Chrome 并返回无头模式
+>
+> **headed 模式下技能看起来像这样：**
+> - `/qa` 在可见浏览器中运行完整测试套件 — 你看到每个页面加载、每次点击、每个断言
+> - `/design-review` 在真实浏览器中截图 — 和你看到的像素相同
+> - `/benchmark` 在 headed 浏览器中测量性能
+
+然后继续用户要求做的任何事情。如果他们没有指定任务，问他们想要测试或浏览什么。

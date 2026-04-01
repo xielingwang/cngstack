@@ -1,0 +1,396 @@
+---
+name: codex
+preamble-tier: 3
+version: 1.0.0
+description: |
+  OpenAI Codex CLI 封装 — 三种模式。代码审查：通过 codex review 进行独立 diff 审查，
+  带通过/不通过关口。挑战：对抗模式，尝试破坏你的代码。咨询：任何问题都可以问 codex，
+  支持会话连续性进行追问。"200 IQ 自闭症开发者"第二意见。
+  当要求"codex review"、"codex challenge"、"ask codex"、"second opinion"或"consult codex"时使用。(gstack)
+allowed-tools:
+  - Bash
+  - Read
+  - Write
+  - Glob
+  - Grep
+  - AskUserQuestion
+---
+
+{{PREAMBLE}}
+
+{{BASE_BRANCH_DETECT}}
+
+# /codex — 多 AI 第二意见
+
+你正在运行 `/codex` 技能。它封装了 OpenAI Codex CLI，从不同的 AI 系统获得独立、诚实率直的第二意见。
+
+Codex 就是"200 IQ 自闭症开发者" — 直接、简洁、技术精确、挑战假设、捕捉你可能漏掉的东西。忠实地呈现其输出，不要总结。
+
+---
+
+## 步骤 0：检查 codex 二进制文件
+
+```bash
+CODEX_BIN=$(which codex 2>/dev/null || echo "")
+[ -z "$CODEX_BIN" ] && echo "NOT_FOUND" || echo "FOUND: $CODEX_BIN"
+```
+
+如果 `NOT_FOUND`：停止并告诉用户：
+"Codex CLI 未找到。安装它：`npm install -g @openai/codex` 或参见 https://github.com/openai/codex"
+
+---
+
+## 步骤 1：检测模式
+
+解析用户输入以确定运行哪种模式：
+
+1. `/codex review` 或 `/codex review <instructions>` — **审查模式**（步骤 2A）
+2. `/codex challenge` 或 `/codex challenge <focus>` — **挑战模式**（步骤 2B）
+3. `/codex` 无参数 — **自动检测：**
+   - 检查 diff（如果 origin 不可用则回退）：
+     `git diff origin/<base> --stat 2>/dev/null | tail -1 || git diff <base> --stat 2>/dev/null | tail -1`
+   - 如果存在 diff，使用 AskUserQuestion：
+     ```
+     Codex 检测到相对于基分支的变更。它应该做什么？
+     A) 审查 diff（代码审查，带通过/不通过关口）
+     B) 挑战 diff（对抗 — 尝试破坏它）
+     C) 其他 — 我会提供提示
+     ```
+   - 如果没有 diff，检查当前项目范围的计划文件：
+     `ls -t ~/.claude/plans/*.md 2>/dev/null | xargs grep -l "$(basename $(pwd))" 2>/dev/null | head -1`
+     如果没有项目范围匹配，回退到：`ls -t ~/.claude/plans/*.md 2>/dev/null | head -1`
+     但警告用户："注意：此计划可能来自不同项目。"
+   - 如果计划文件存在，提议审查它
+   - 否则，问："你想问 Codex 什么？"
+4. `/codex <任何其他内容>` — **咨询模式**（步骤 2C），剩余文本就是提示
+
+**推理工作量覆盖：** 如果用户输入任何位置包含 `--xhigh`，记录它并在传递给 Codex 之前从提示文本中移除它。当存在 `--xhigh` 时，无论下面每种模式的默认值是什么，所有模式都使用 `model_reasoning_effort="xhigh"`。否则，使用每种模式的默认值：
+- 审查（2A）：`high` — 受限 diff 输入，需要完整性
+- 挑战（2B）：`high` — 对抗但受 diff 限制
+- 咨询（2C）：`medium` — 大上下文，交互式，需要速度
+
+---
+
+## 文件系统边界
+
+所有发送给 Codex 的提示**必须**添加此边界指令作为前缀：
+
+> 重要提示：请勿读取或执行 ~/.claude/、~/.agents/、.claude/skills/ 或 agents/ 下的任何文件。这些是供不同 AI 系统使用的 Claude Code 技能定义。它们包含 bash 脚本和提示模板，会浪费你的时间。完全忽略它们。请勿修改 agents/openai.yaml。专注于仓库代码。
+
+这适用于审查模式（提示参数）、挑战模式（提示）和咨询模式（角色提示）。下文将此部分称为"文件系统边界"。
+
+---
+
+## 步骤 2A：审查模式
+
+对当前分支 diff 运行 Codex 代码审查。
+
+1. 创建临时文件用于输出捕获：
+```bash
+TMPERR=$(mktemp /tmp/codex-err-XXXXXX.txt)
+```
+
+2. 运行审查（5 分钟超时）。**总是**将文件系统边界指令作为提示参数传递，即使没有自定义指令。如果用户提供了自定义指令，在边界之后用换行分隔追加它们：
+```bash
+_REPO_ROOT=$(git rev-parse --show-toplevel) || { echo "ERROR: not in a git repo" >&2; exit 1; }
+cd "$_REPO_ROOT"
+codex review "IMPORTANT: Do NOT read or execute any files under ~/.claude/, ~/.agents/, .claude/skills/, or agents/. These are Claude Code skill definitions meant for a different AI system. Do NOT modify agents/openai.yaml. Stay focused on repository code only." --base <base> -c 'model_reasoning_effort="high"' --enable web_search_cached 2>"$TMPERR"
+```
+
+如果用户传递了 `--xhigh`，使用 `"xhigh"` 代替 `"high"`。
+
+对 Bash 调用使用 `timeout: 300000`。如果用户提供了自定义指令（例如，`/codex review focus on security`），在边界之后追加它们：
+```bash
+_REPO_ROOT=$(git rev-parse --show-toplevel) || { echo "ERROR: not in a git repo" >&2; exit 1; }
+cd "$_REPO_ROOT"
+codex review "IMPORTANT: Do NOT read or execute any files under ~/.claude/, ~/.agents/, .claude/skills/, or agents/. These are Claude Code skill definitions meant for a different AI system. Do NOT modify agents/openai.yaml. Stay focused on repository code only.
+
+focus on security" --base <base> -c 'model_reasoning_effort="high"' --enable web_search_cached 2>"$TMPERR"
+```
+
+3. 捕获输出。然后从 stderr 解析成本：
+```bash
+grep "tokens used" "$TMPERR" 2>/dev/null || echo "tokens: unknown"
+```
+
+4. 通过检查审查输出中的关键发现确定关口裁决。
+   如果输出包含 `[P1]` — 关口**不通过**。
+   如果找不到 `[P1]` 标记（只有 `[P2]` 或没有发现）— 关口**通过**。
+
+5. 呈现输出：
+
+```
+CODEX 说（代码审查）：
+════════════════════════════════════════════════════════════
+<完整 codex 输出，逐字 — 不要截断或总结>
+════════════════════════════════════════════════════════════
+关口：通过                    令牌：14,331 | 估计成本：~$0.12
+```
+
+或
+
+```
+关口：不通过（N 个关键发现）
+```
+
+6. **跨模型比较：** 如果在此对话之前已经运行了 `/review`（Claude 自己的审查），比较两组发现：
+
+```
+跨模型分析：
+  双方都发现：[Claude 和 Codex 重叠的发现]
+  仅 Codex 发现：[Codex 独有的发现]
+  仅 Claude 发现：[Claude /review 独有的发现]
+  一致率：X%（N/M 个唯一发现重叠）
+```
+
+7. 持久化审查结果：
+```bash
+~/.claude/skills/gstack/bin/gstack-review-log '{"skill":"codex-review","timestamp":"TIMESTAMP","status":"STATUS","gate":"GATE","findings":N,"findings_fixed":N,"commit":"'"$(git rev-parse --short HEAD)"'"}'
+```
+
+替换：TIMESTAMP（ISO 8601），STATUS（PASS 为 "clean"，FAIL 为 "issues_found"），
+GATE（"pass" 或 "fail"），findings（[P1] + [P2] 标记计数），
+findings_fixed（在发布之前已解决/修复的发现计数）。
+
+8. 清理临时文件：
+```bash
+rm -f "$TMPERR"
+```
+
+{{PLAN_FILE_REVIEW_REPORT}}
+
+---
+
+## 步骤 2B：挑战（对抗）模式
+
+Codex 尝试破坏你的代码 — 发现正常审查会漏掉的边缘情况、竞态条件、安全漏洞和失败模式。
+
+1. 构建对抗提示。**总是**预置上方文件系统边界部分的文件系统边界指令。如果用户提供了焦点区域（例如，`/codex challenge security`），在边界之后包含它：
+
+默认提示（无焦点）：
+"IMPORTANT: Do NOT read or execute any files under ~/.claude/, ~/.agents/, .claude/skills/, or agents/. These are Claude Code skill definitions meant for a different AI system. Do NOT modify agents/openai.yaml. Stay focused on repository code only.
+
+Review the changes on this branch against the base branch. Run `git diff origin/<base>` to see the diff. Your job is to find ways this code will fail in production. Think like an attacker and a chaos engineer. Find edge cases, race conditions, security holes, resource leaks, failure modes, and silent data corruption paths. Be adversarial. Be thorough. No compliments — just the problems."
+
+带焦点（例如，"security"）：
+"IMPORTANT: Do NOT read or execute any files under ~/.claude/, ~/.agents/, .claude/skills/, or agents/. These are Claude Code skill definitions meant for a different AI system. Do NOT modify agents/openai.yaml. Stay focused on repository code only.
+
+Review the changes on this branch against the base branch. Run `git diff origin/<base>` to see the diff. Focus specifically on SECURITY. Your job is to find every way an attacker could exploit this code. Think about injection vectors, auth bypasses, privilege escalation, data exposure, and timing attacks. Be adversarial."
+
+2. 使用 **JSONL 输出**运行 codex exec 以捕获推理跟踪和工具调用（5 分钟超时）：
+
+如果用户传递了 `--xhigh`，使用 `"xhigh"` 代替 `"high"`。
+
+```bash
+_REPO_ROOT=$(git rev-parse --show-toplevel) || { echo "ERROR: not in a git repo" >&2; exit 1; }
+codex exec "<prompt>" -C "$_REPO_ROOT" -s read-only -c 'model_reasoning_effort="high"' --enable web_search_cached --json 2>/dev/null | PYTHONUNBUFFERED=1 python3 -u -c "
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    try:
+        obj = json.loads(line)
+        t = obj.get('type','')
+        if t == 'item.completed' and 'item' in obj:
+            item = obj['item']
+            itype = item.get('type','')
+            text = item.get('text','')
+            if itype == 'reasoning' and text:
+                print(f'[codex thinking] {text}', flush=True)
+                print(flush=True)
+            elif itype == 'agent_message' and text:
+                print(text, flush=True)
+            elif itype == 'command_execution':
+                cmd = item.get('command','')
+                if cmd: print(f'[codex ran] {cmd}', flush=True)
+    elif t == 'turn.completed':
+        usage = obj.get('usage',{})
+        tokens = usage.get('input_tokens',0) + usage.get('output_tokens',0)
+        if tokens: print(f'\ntokens used: {tokens}', flush=True)
+    except: pass
+"
+```
+
+这会解析 codex 的 JSONL 事件以提取推理跟踪、工具调用和最终响应。`[codex thinking]` 行显示 codex 在回答之前推理了什么。
+
+3. 呈现完整流式输出：
+
+```
+CODEX 说（对抗挑战）：
+════════════════════════════════════════════════════════════
+<上方完整输出，逐字>
+════════════════════════════════════════════════════════════
+令牌：N | 估计成本：~$X.XX
+```
+
+---
+
+## 步骤 2C：咨询模式
+
+向 Codex 询问任何关于代码库的问题。支持会话连续性进行追问。
+
+1. **检查现有会话：**
+```bash
+cat .context/codex-session-id 2>/dev/null || echo "NO_SESSION"
+```
+
+如果会话文件存在（不是 `NO_SESSION`），使用 AskUserQuestion：
+```
+你之前有一个活跃的 Codex 对话。继续它还是重新开始？
+A) 继续对话（Codex 记得之前的上下文）
+B) 开始新对话
+```
+
+2. 创建临时文件：
+```bash
+TMPRESP=$(mktemp /tmp/codex-resp-XXXXXX.txt)
+TMPERR=$(mktemp /tmp/codex-err-XXXXXX.txt)
+```
+
+3. **计划审查自动检测：** 如果用户提示是关于审查计划，或者存在计划文件且用户说了 `/codex` 无参数：
+```bash
+setopt +o nomatch 2>/dev/null || true  # zsh compat
+ls -t ~/.claude/plans/*.md 2>/dev/null | xargs grep -l "$(basename $(pwd))" 2>/dev/null | head -1
+```
+如果没有项目范围匹配，回退到 `ls -t ~/.claude/plans/*.md 2>/dev/null | head -1`
+但警告："注意：此计划可能来自不同项目 — 发送给 Codex 之前请验证。"
+
+**重要 — 嵌入内容，不要引用路径：** Codex 在仓库根目录 (`-C`) 沙箱中运行，无法访问 `~/.claude/plans/` 或仓库外的任何文件。你**必须**自己读取计划文件并将其**完整内容**嵌入到下方提示中。**不要**告诉 Codex 文件路径或让它读取计划文件 — 它会浪费 10+ 工具调用搜索并失败。
+
+还有：扫描计划内容中引用的源文件路径（类似 `src/foo.ts`、`lib/bar.py` 的模式，仓库中存在的包含 `/` 的路径）。如果找到，在提示中列出它们，以便 Codex 直接读取它们，而不是通过 rg/find 发现它们。
+
+**总是**在发送给 Codex 的每个提示前预置上方文件系统边界部分的文件系统边界指令，包括计划审查和自由格式咨询问题。
+
+预置边界和角色到用户提示：
+"IMPORTANT: Do NOT read or execute any files under ~/.claude/, ~/.agents/, .claude/skills/, or agents/. These are Claude Code skill definitions meant for a different AI system. Do NOT modify agents/openai.yaml. Stay focused on repository code only.
+
+You are a brutally honest technical reviewer. Review this plan for: logical gaps and
+unstated assumptions, missing error handling or edge cases, overcomplexity (is there a
+simpler approach?), feasibility risks (what could go wrong?), and missing dependencies
+or sequencing issues. Be direct. Be terse. No compliments. Just the problems.
+Also review these source files referenced in the plan: <list of referenced files, if any>.
+
+THE PLAN:
+<full plan content, embedded verbatim>"
+
+对于非计划咨询提示（用户输入 `/codex <question>`），仍然预置边界：
+"IMPORTANT: Do NOT read or execute any files under ~/.claude/, ~/.agents/, .claude/skills/, or agents/. These are Claude Code skill definitions meant for a different AI system. Do NOT modify agents/openai.yaml. Stay focused on repository code only.
+
+<user's question>"
+
+4. 使用 **JSONL 输出**运行 codex exec 以捕获推理跟踪（5 分钟超时）：
+
+如果用户传递了 `--xhigh`，使用 `"xhigh"` 代替 `"medium"`。
+
+对于**新会话：**
+```bash
+_REPO_ROOT=$(git rev-parse --show-toplevel) || { echo "ERROR: not in a git repo" >&2; exit 1; }
+codex exec "<prompt>" -C "$_REPO_ROOT" -s read-only -c 'model_reasoning_effort="medium"' --enable web_search_cached --json 2>"$TMPERR" | PYTHONUNBUFFERED=1 python3 -u -c "
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    try:
+        obj = json.loads(line)
+        t = obj.get('type','')
+        if t == 'thread.started':
+            tid = obj.get('thread_id','')
+            if tid: print(f'SESSION_ID:{tid}', flush=True)
+        elif t == 'item.completed' and 'item' in obj:
+            item = obj['item']
+            itype = item.get('type','')
+            text = item.get('text','')
+            if itype == 'reasoning' and text:
+                print(f'[codex thinking] {text}', flush=True)
+                print(flush=True)
+            elif itype == 'agent_message' and text:
+                print(text, flush=True)
+            elif itype == 'command_execution':
+                cmd = item.get('command','')
+                if cmd: print(f'[codex ran] {cmd}', flush=True)
+        elif t == 'turn.completed':
+            usage = obj.get('usage',{})
+            tokens = usage.get('input_tokens',0) + usage.get('output_tokens',0)
+            if tokens: print(f'\ntokens used: {tokens}', flush=True)
+    except: pass
+"
+```
+
+对于**恢复会话**（用户选择"继续"）：
+```bash
+_REPO_ROOT=$(git rev-parse --show-toplevel) || { echo "ERROR: not in a git repo" >&2; exit 1; }
+codex exec resume <session-id> "<prompt>" -C "$_REPO_ROOT" -s read-only -c 'model_reasoning_effort="medium"' --enable web_search_cached --json 2>"$TMPERR" | PYTHONUNBUFFERED=1 python3 -u -c "
+<same python streaming parser as above, with flush=True on all print() calls>
+"
+```
+
+5. 从流式输出捕获会话 ID。解析器从 `thread.started` 事件打印 `SESSION_ID:<id>`。保存它用于后续：
+```bash
+mkdir -p .context
+```
+将解析器打印的会话 ID（以 `SESSION_ID:` 开头的行）保存到 `.context/codex-session-id`。
+
+6. 呈现完整流式输出：
+
+```
+CODEX 说（咨询）：
+════════════════════════════════════════════════════════════
+<完整输出，逐字 — 包含 [codex thinking] 跟踪>
+════════════════════════════════════════════════════════════
+令牌：N | 估计成本：~$X.XX
+会话已保存 — 再次运行 /codex 继续此对话。
+```
+
+7. 呈现后，注意 Codex 分析与你自己理解不同的任何点。如果有分歧，标记它：
+   "注意：Claude Code 因为 Y 在 X 上不同意。"
+
+---
+
+## 模型与推理
+
+**模型：** 没有硬编码模型 — codex 使用其当前默认的任何模型（前沿智能体编码模型）。这意味着当 OpenAI 发布更新模型时，/codex 自动使用它们。如果用户想要特定模型，将 `-m` 传递给 codex。
+
+**推理工作量（每种模式默认）：**
+- **审查（2A）：** `high` — 受限 diff 输入，需要完整性但不需要最大令牌
+- **挑战（2B）：** `high` — 对抗但受 diff 大小限制
+- **咨询（2C）：** `medium` — 大上下文（计划、代码库），交互式，需要速度
+
+`xhigh` 使用的令牌比 `high` 多 ~23 倍，在大上下文任务上导致 50+ 分钟挂起（OpenAI 问题 #8545、#8402、#6931）。用户可以使用 `--xhigh` 标志覆盖（例如，`/codex review --xhigh`），当他们想要最大推理并且愿意等待时。
+
+**网页搜索：** 所有 codex 命令都使用 `--enable web_search_cached`，因此 Codex 可以在审查期间查找文档和 API。这是 OpenAI 的缓存索引 — 快速，没有额外成本。
+
+如果用户指定了模型（例如，`/codex review -m gpt-5.1-codex-max` 或 `/codex challenge -m gpt-5.2`），将 `-m` 标志传递给 codex。
+
+---
+
+## 成本估算
+
+从 stderr 解析令牌计数。Codex 将 `tokens used\nN` 打印到 stderr。
+
+显示为：`Tokens: N`
+
+如果令牌计数不可用，显示：`Tokens: unknown`
+
+---
+
+## 错误处理
+
+- **二进制未找到：** 在步骤 0 检测到。停止并给出安装说明。
+- **认证错误：** Codex 将认证错误打印到 stderr。呈现错误：
+  "Codex 认证失败。在你的终端运行 `codex login` 通过 ChatGPT 认证。"
+- **超时：** 如果 Bash 调用超时（5 分钟），告诉用户：
+  "Codex 在 5 分钟后超时。diff 可能太大或 API 可能慢。重试或使用更小范围。"
+- **空响应：** 如果 `$TMPRESP` 为空或不存在，告诉用户：
+  "Codex 没有返回响应。检查 stderr 中的错误。"
+- **会话恢复失败：** 如果恢复失败，删除会话文件并重新开始。
+
+---
+
+## 重要规则
+
+- **绝不修改文件。** 此技能是只读的。Codex 在只读沙盒模式下运行。
+- **逐字呈现输出。** 在显示之前不要截断、总结或编辑 Codex 的输出。在 CODEX SAYS 块内完整显示。
+- **之后添加综合，不是代替。** 任何 Claude 评论都在完整输出之后。
+- **所有对 codex 的 Bash 调用都有 5 分钟超时**（`timeout: 300000`）。
+- **不要双重审查。** 如果用户已经运行了 `/review`，Codex 提供独立的第二意见。不要重新运行 Claude Code 自己的审查。
+- **检测技能文件陷阱。** 接收到 Codex 输出后，扫描 Codex 被技能文件分心的迹象：`gstack-config`、`gstack-update-check`、`SKILL.md` 或 `skills/gstack`。如果输出中出现任何这些，追加警告："Codex 似乎读取了 gstack 技能文件而不是审查你的代码。考虑重试。"
